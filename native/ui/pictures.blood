@@ -1,0 +1,361 @@
+/// Which pictures are on screen, which to load and which to free.
+namespace qw.native
+
+struct Shot {
+    key: str
+    id: str
+    url: str
+    alt: str
+    offline: bool
+    w: u32
+    h: u32
+    fill: bool
+}
+
+@derive(Copy)
+pub struct Grid {
+    pub cols: u64
+    pub w: f32
+    /// Height of the picture and of a whole row with its caption and gap.
+    pub h: f32
+    pub row: f32
+}
+
+pub const GAP: f32 = 12.0
+/// Rows drawn above and below the visible ones.
+const SPARE_ROWS: u64 = 1
+
+/// Room for content between the page margins.
+pub fn Native.body_w(m: Native) -> f32 {
+    let w = m.size.w - m.edges.left - m.edges.right - 32.0
+    if m.app.dialog != .None || !(m.menu is .None) { std.num.min<f32>(w, 560.0) } else { w }
+}
+
+/// Whether the screen shows saved wallpapers, with no grid of images above them.
+priv fn Native.shows_saved(m: Native) -> bool { m.app.screen == "images" && m.app.images.saved && !(m.app.dialog is .PickWallpaper {}) }
+
+pub fn Native.grid(m: Native) -> Grid {
+    let w = m.body_w()
+    if m.shows_saved() {
+        let cols = std.num.max(((w + GAP) / (110.0 + GAP)).to_u64(), 2)
+        let tile = (w - GAP * (cols - 1).to_f32()) / cols.to_f32()
+        // About the shape of a phone.
+        return Grid { cols, w: tile, h: tile * 2.1, row: tile * 2.1 + GAP }
+    }
+    let picking = m.app.dialog is .PickWallpaper {}
+    let cols = std.num.max(((w + GAP) / ((if picking { 120.0 } else { 170.0 }) + GAP)).to_u64(), 2)
+    let tile = (w - GAP * (cols - 1).to_f32()) / cols.to_f32()
+    let wide = m.app.screen == "images" && !picking && m.app.images.orient == "landscape"
+    let h = tile * (if wide { 0.625 } else { 1.4 })
+    Grid { cols, w: tile, h, row: h + (if picking { 0.0 } else { m.sp(14.0) * 1.35 + m.sp(12.0) * 1.35 + 8.0 }) + GAP }
+}
+
+/// The wallpapers of the grid that is on top.
+pub fn Native.grid_items(m: Native) -> Vec<qw.Wallpaper> {
+    let a = m.app
+    if a.dialog is .PickWallpaper {} {
+        // Favorites first, then what the Images screen shows.
+        let out: Vec<qw.Wallpaper> = [f.wallpaper.clone() for f in a.data.library.items if f.wallpaper.terms().usable()]
+        for w in a.images.items { if w.terms().usable() && !a.data.library.has(w.id) { out.push(w.clone()) } }
+        return out
+    }
+    match a.screen {
+        "images" => a.images.items.clone(),
+        _ => [],
+    }
+}
+
+/// Tells which part of the grid is visible. `top` is the grid's edge in a window `h` high.
+/// Answers whether other rows must be drawn.
+pub fn Native.looked(mut m: Native, top: f32, h: f32) -> bool {
+    let g = m.grid()
+    let first = std.num.max<f32>(-top / g.row, 0.0).to_u64()
+    let last = std.num.max<f32>((h - top) / g.row, 0.0).to_u64() + 1
+    if first == m.first && last == m.last { return false }
+    m.first = first
+    m.last = last
+    true
+}
+
+/// The rows to draw out of `n` items.
+pub fn Native.window(m: Native, n: u64) -> (u64, u64) {
+    let cols = m.grid().cols
+    let rows = (n + cols - 1) / cols
+    let last = std.num.min(m.last + SPARE_ROWS, rows)
+    (std.num.min(if m.first > SPARE_ROWS { m.first - SPARE_ROWS } else { 0 }, last), last)
+}
+
+fn Native.shot(m: Native, w: qw.Wallpaper, big: bool) -> Shot {
+    let stored = m.app.is_offline(w.id)
+    // When one address fails, the other stands in.
+    let spare = w.thumb != w.preview
+    if big {
+        let side = std.num.min<f32>(m.body_w() * m.density, 880.0).to_u32()
+        return Shot { key: "l:${w.id}", id: w.id.clone(), url: w.preview.clone(), alt: if spare { w.thumb.clone() } else { "" }, offline: stored, w: side, h: side, fill: false }
+    }
+    // 300 pixels across keep about 16 pictures inside the memory budget.
+    let g = m.grid()
+    let k = std.num.min<f32>(m.density, 300.0 / g.w)
+    Shot { key: "t:${w.id}", id: w.id.clone(), url: w.thumb.clone(), alt: if spare { w.preview.clone() } else { "" }, offline: stored, w: (g.w * k).to_u32(), h: (g.h * k).to_u32(), fill: true }
+}
+
+/// An image from a web address that is being stored. The tile waits for the copy, so it is downloaded once.
+priv fn Native.coming(m: Native, w: qw.Wallpaper) -> bool {
+    w.provider == "web" && m.app.data.library.find(w.id) is .Some(i) && m.app.data.library.items[i].copy is .Pending | .Downloading
+}
+
+priv fn Native.shots(m: Native) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    if m.app.dialog is .Details { id, .. } { if m.app.wallpaper(id) is .Some(w) { if !m.coming(w) { out.push(m.shot(w, true)) } } }
+    let items = m.grid_items()
+    let cols = m.grid().cols
+    let (a, b) = m.window(items.len())
+    for i in a * cols..std.num.min(b * cols, items.len()) { if !m.coming(items[i]) { out.push(m.shot(items[i], false)) } }
+    out
+}
+
+/// Size of the drawing of `c` inside a tile, in points.
+priv fn drawn(c: qw.Composition, g: Grid) -> ui.Size {
+    let (w, h) = (c.style.width.to_f32(), c.style.height.to_f32())
+    let k = std.num.min<f32>(g.w / w, g.h / h)
+    ui.Size { w: std.num.max<f32>(w * k, 1.0), h: std.num.max<f32>(h * k, 1.0) }
+}
+
+/// What to load for the pictures on screen, each with its key.
+priv fn Native.needed(m: Native) -> Vec<(str, Want)> {
+    let out: Vec<(str, Want)> = []
+    if m.shows_saved() {
+        let g = m.grid()
+        let n = m.app.data.saved.len()
+        // The first recent wallpaper starts a new row.
+        let upper = rows(n, g.cols) * g.cols
+        let all = upper + m.app.recents.len()
+        let (a, b) = m.window(all)
+        // As sharp as the memory budget allows when every row near the screen is loaded.
+        let near = g.cols.to_f32() * ((m.size.h / g.row).ceil() + 1.0 + SPARE_ROWS.to_f32() * 2.0)
+        let k = std.num.min<f32>(std.num.min<f32>(m.density, 2.0), (TILE_BUDGET.to_f32() / (4.0 * near * g.w * g.h)).sqrt())
+        for i in a * g.cols..std.num.min(b * g.cols, all) {
+            if i >= n && i < upper { continue }
+            let c = if i < n { m.app.data.saved[i].comp.clone() } else { m.app.recents[i - upper].clone() }
+            let size = drawn(c, g)
+            let key = if i < n { "s:${m.app.data.saved[i].id}" } else { recent_key(c) }
+            out.push((key.clone(), .Drawing { key, spec: std.json.encode(c), src: m.app.source_of(c, 640), w: (size.w * k + 0.5).to_u32(), h: (size.h * k + 0.5).to_u32() }))
+        }
+        return out
+    }
+    for s in m.shots() {
+        out.push((s.key.clone(), .Picture { key: s.key.clone(), id: s.id.clone(), url: s.url.clone(), alt: s.alt.clone(), offline: s.offline, w: s.w, h: s.h, fill: s.fill }))
+    }
+    out
+}
+
+fn Native.settle_pictures(mut m: Native) {
+    m.clock += 1
+    let now = m.clock
+    for n in m.needed() {
+        match m.pics.find_index({ p => p.key == n.0 }) {
+            .Some(i) => { m.pics[i].used = now },
+            .None => {
+                m.pics.push(Pic { key: n.0.clone(), image: ui.ImageId.none(), w: 0.0, h: 0.0, bytes: 0, state: .Loading, used: now })
+                m.wants.push(n.1.clone())
+            },
+        }
+    }
+    // A picture that failed is tried again the next time it comes on screen.
+    m.pics.retain { p => p.state != .Failed || p.used == now || p.key == PREVIEW }
+    let total: u64 = 0
+    for p in m.pics { if p.key != PREVIEW { total += p.bytes } }
+    while total > TILE_BUDGET {
+        let oldest: Option<u64> = .None
+        for i in 0..m.pics.len() {
+            let p = m.pics[i]
+            if p.key == PREVIEW || p.state != .Ready || p.used == now { continue }
+            if oldest is .Some(o) { if m.pics[o].used <= p.used { continue } }
+            oldest = .Some(i)
+        }
+        let .Some(o) = oldest else { return }
+        let gone = m.pics.remove(o) catch { _ => return }
+        total -= gone.bytes
+        m.freed.push(gone.image)
+    }
+}
+
+pub const PREVIEW: str = "preview"
+
+pub fn Native.find_pic(m: Native, key: str) -> Option<u64> { m.pics.find_index({ p => p.key == key }) }
+
+/// A picture arrived and is on the graphics card. Its size is in pixels.
+pub fn Native.picture(mut m: Native, key: str, image: ui.ImageId, w: u32, h: u32) {
+    let fresh = Pic { key: key.clone(), image, w: w.to_f32(), h: h.to_f32(), bytes: w.to_u64() * h.to_u64() * 4, state: .Ready, used: m.clock }
+    match m.find_pic(key) {
+        .Some(i) => {
+            if m.pics[i].state == .Ready { m.freed.push(m.pics[i].image) }
+            fresh.used = m.pics[i].used
+            m.pics[i] = move fresh
+        },
+        .None => { if key == PREVIEW { m.pics.push(move fresh) } else { m.freed.push(image) } },
+    }
+}
+
+/// A picture could not be loaded. `why` is a short code or `error 404`.
+pub fn Native.no_picture(mut m: Native, key: str, why: str = "") {
+    if m.find_pic(key) is .Some(i) { if m.pics[i].state != .Ready {
+        m.pics[i].state = .Failed
+        m.pics[i].why = why.clone()
+    } }
+}
+
+fn picture_problem(why: str) -> str {
+    match why {
+        "" | "failed" | "missing" => "No picture",
+        "network" | "timeout" => "No picture: no answer from the server",
+        "malformed" | "unsupported" => "No picture: the app cannot read this format",
+        "too_large" | "memory" => "No picture: the file is too large",
+        _ => "No picture: $why",
+    }
+}
+
+// ---- Drawing ----
+
+/// The picture `key` in a box of `w` by `h`, or a quiet box until it arrives.
+fn Native.photo(m: Native, mut v: ui.View<Msg>, key: str, w: f32, h: f32, radius: f32) {
+    if m.find_pic(key) is .Some(i) {
+        let p = m.pics[i]
+        if p.state == .Ready {
+            let st = v.style(ui.Style { radius, clip_children: true })
+            v.stack("photo", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v => v.image("image", ui.Size { w, h }, p.image) }
+            v.decorative()
+            return
+        }
+        if p.state == .Failed {
+            let st = v.style(ui.Style { bg: .Some(rgb(m.look.sunk)), radius, pad: ui.Insets.all(8.0) })
+            v.col("photo", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st, justify: .Center }) { mut v =>
+                v.decorative()
+                let center = v.style(ui.Style { font: ui.Font.aligned(m.sp(13.0), ui.FACE_REGULAR, .Center), color: .Some(rgb(m.look.soft)) })
+                v.text_box("text", picture_problem(p.why), .Fill, .Hug, center)
+            }
+            return
+        }
+    }
+    let st = v.style(ui.Style { bg: .Some(rgb(m.look.sunk)), radius, pad: ui.Insets.all(8.0) })
+    v.col("photo", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st, justify: .Center }) { mut v =>
+        v.decorative()
+        let center = v.style(ui.Style { font: ui.Font.aligned(m.sp(13.0), ui.FACE_REGULAR, .Center), color: .Some(rgb(m.look.soft)) })
+        v.text_box("text", "Loading", .Fill, .Hug, center)
+    }
+}
+
+/// Tiles of `items`. Only rows near the screen are declared; spacers stand in for the others.
+fn Native.tiles(m: Native, mut v: ui.View<Msg>, items: Vec<qw.Wallpaper>, act_name: str) {
+    let g = m.grid()
+    let rows = (items.len() + g.cols - 1) / g.cols
+    let (a, b) = m.window(items.len())
+    v.col("grid", ui.Box {}) { mut v =>
+        if a > 0 { v.spacer("above", .Fill, .Fixed { pt: a.to_f32() * g.row }) }
+        for r in a..b {
+            v.row_ix(r, ui.Box { h: .Fixed { pt: g.row }, gap: GAP }) { mut v =>
+                for i in r * g.cols..std.num.min((r + 1) * g.cols, items.len()) { m.tile(mut v, items[i], g, act_name) }
+            }
+        }
+        if rows > b { v.spacer("below", .Fill, .Fixed { pt: (rows - b).to_f32() * g.row }) }
+    }
+}
+
+priv fn Native.tile(m: Native, mut v: ui.View<Msg>, w: qw.Wallpaper, g: Grid, act_name: str) {
+    let a = m.app
+    let picking = act_name == "compose"
+    v.stack(w.id, ui.Box { w: .Fixed { pt: g.w }, h: .Fixed { pt: g.row - GAP } }) { mut v =>
+        v.col("face", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            v.decorative()
+            m.photo(mut v, "t:${w.id}", g.w, g.h, 10.0)
+            if !picking {
+                let title = clip(mut v, w.title, g.w - 4.0, ui.Font.sized(m.sp(14.0), ui.FACE_REGULAR))
+                m.para(mut v, "title", title, 14.0, m.look.ink, ui.FACE_REGULAR)
+                let own = w.terms() == .Own && w.width > 0
+                let note: str = if own { "${w.width} × ${w.height}" } else if w.terms().usable() { w.terms().label().clone() } else { "View only" }
+                let color = m.look.soft
+                if a.data.library.find(w.id) is .Some(i) {
+                    let copy = a.data.library.items[i].copy
+                    if copy.needs_notice() {
+                        note = copy.label().clone()
+                        color = if copy is .Failed | .Unavailable { m.look.bad } else { m.look.soft }
+                    }
+                }
+                m.para(mut v, "note", note, 12.0, color, ui.FACE_REGULAR)
+            }
+        }
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(m.look.ink).with_alpha(0.12)), radius: 10.0,
+            pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0), color: .Some(ui.Color.clear()),
+        })
+        v.button_box("open", "${w.title}, ${w.width} by ${w.height}", .Fill, .Fill, st, act(act_name, w.id))
+        if !picking {
+            m.corner(mut v) { mut v => m.heart_button(mut v, w.id, a.data.library.has(w.id)) }
+        }
+    }
+}
+
+fn Native.heart_button(m: Native, mut v: ui.View<Msg>, id: str, on: bool) {
+    m.icon_button(mut v, "heart", if on { "heart-full" } else { "heart" }, if on { "Remove from favorites" } else { "Add to favorites" }, on, act("favorite", id))
+}
+
+/// The saved wallpapers and then the recent ones, the newest first. A tap opens one.
+fn Native.saved_page(m: Native, mut v: ui.View<Msg>) {
+    let all = m.app.data.saved
+    let recent = m.app.recents
+    if all.is_empty() && recent.is_empty() {
+        m.empty(mut v, "Nothing is saved yet", "Tap Save in Create to keep a wallpaper here.", [])
+        return
+    }
+    let g = m.grid()
+    let upper = rows(all.len(), g.cols)
+    let (a, b) = m.window((upper + rows(recent.len(), g.cols)) * g.cols)
+    v.col("grid", ui.Box {}) { mut v =>
+        if a > 0 && upper > 0 { v.spacer("above", .Fill, .Fixed { pt: std.num.min(a, upper).to_f32() * g.row }) }
+        for r in a..std.num.min(b, upper) {
+            v.row("saved.$r", ui.Box { h: .Fixed { pt: g.row }, gap: GAP }) { mut v =>
+                for i in r * g.cols..std.num.min((r + 1) * g.cols, all.len()) {
+                    let s = all[i]
+                    m.drawing(mut v, s.id, "s:${s.id}", s.comp, g, act("saved_open", s.id), s.id)
+                }
+            }
+        }
+        if upper > b { v.spacer("below", .Fill, .Fixed { pt: (upper - b).to_f32() * g.row }) }
+        // There are at most 12 recent ones, so all are declared.
+        if !recent.is_empty() {
+            m.heading(mut v, "recent", "Recent", 16.0)
+            v.spacer("under", .Fill, .Fixed { pt: GAP })
+        }
+        for r in 0..rows(recent.len(), g.cols) {
+            v.row("recent.$r", ui.Box { h: .Fixed { pt: g.row }, gap: GAP }) { mut v =>
+                for i in r * g.cols..std.num.min((r + 1) * g.cols, recent.len()) { m.drawing(mut v, "$i", recent_key(recent[i]), recent[i], g, act("recent", "$i")) }
+            }
+        }
+    }
+}
+
+priv fn rows(n: u64, cols: u64) -> u64 { (n + cols - 1) / cols }
+
+/// Recent wallpapers have no id, and their places in the list change, so the picture is named after the content.
+priv fn recent_key(c: qw.Composition) -> str { "r:${std.hash.xxh64(std.bytes.of_str(std.json.encode(c)).view_of(), 0)}" }
+
+/// A wallpaper as a tile. `id` is the saved wallpaper that its button deletes.
+priv fn Native.drawing(m: Native, mut v: ui.View<Msg>, key: str, picture: str, c: qw.Composition, g: Grid, move open: Msg, id: str = "") {
+    v.stack(key, ui.Box { w: .Fixed { pt: g.w }, h: .Fixed { pt: g.h } }) { mut v =>
+        v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            let size = drawn(c, g)
+            m.photo(mut v, picture, size.w, size.h, 10.0)
+        }
+        m.cover(mut v, "Open. ${qw.describe(c)}", open)
+        if !id.is_empty() { m.corner(mut v) { mut v => m.icon_button(mut v, "delete", "trash", "Delete", false, act("saved_delete", id)) } }
+    }
+}
+
+/// A round button over the upper right corner of a picture.
+priv fn Native.corner(m: Native, mut v: ui.View<Msg>, button: |mut ui.View<Msg>| -> ()) {
+    v.row("corner", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+        let back = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(m.look.surface).with_alpha(0.88)) })
+        v.col("disc", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, style: back }) { mut v => button(mut v) }
+    }
+}

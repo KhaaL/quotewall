@@ -1,0 +1,87 @@
+/// Finding quotes on Wikiquote: a search, then the quotes of one page.
+namespace qw
+
+/// What the Wikiquote view shows. Nothing here is stored; a quote is kept by copying it.
+pub struct WikiView {
+    pub query: str = ""
+    pub hits: Vec<WikiHit> = []
+    /// Title of the open page. Empty while the results are shown.
+    pub page: str = ""
+    pub quotes: Vec<Quote> = []
+    /// Identifies the current request. Answers with another number are stale.
+    pub seq: u32 = 0
+    pub loading: bool = false
+    /// A search has been answered.
+    pub searched: bool = false
+    pub error: str = ""
+}
+
+priv fn App.wiki_ask(mut a: App, move url: str) {
+    a.cmds.push(.Cancel { id: "wiki:${a.wiki.seq}" })
+    a.wiki.seq += 1
+    a.wiki.loading = true
+    a.wiki.error = ""
+    a.cmds.push(.Http { id: "wiki:${a.wiki.seq}", url, delay_ms: 0, timeout_ms: 20000, max_bytes: JSON_LIMIT })
+}
+
+pub fn App.wiki_find(mut a: App, text: str) {
+    if !a.settings.wikiquote_enabled || text.trim().is_empty() { return }
+    a.wiki.query = text.trim()
+    a.wiki.hits = []
+    a.wiki.quotes = []
+    a.wiki.page = ""
+    a.wiki.searched = false
+    a.wiki_ask(wikiquote_search_url(text))
+}
+
+pub fn App.wiki_open(mut a: App, title: str) {
+    if !a.settings.wikiquote_enabled { return }
+    a.wiki.page = title.clone()
+    a.wiki.quotes = []
+    a.quotes.text = ""
+    a.wiki_ask(wikiquote_page_url(title))
+}
+
+/// Returns to the results.
+pub fn App.wiki_back(mut a: App) {
+    a.cmds.push(.Cancel { id: "wiki:${a.wiki.seq}" })
+    a.wiki.seq += 1
+    a.wiki.loading = false
+    a.wiki.error = ""
+    a.wiki.page = ""
+    a.wiki.quotes = []
+    a.quotes.text = ""
+}
+
+pub fn App.wiki_answer(mut a: App, body: str) needs { Clock } {
+    a.wiki.loading = false
+    if a.wiki.page.is_empty() {
+        match (try read_wiki_hits(body)) {
+            .Ok(hits) => {
+                a.wiki.hits = move hits
+                a.wiki.searched = true
+            },
+            .Err(e) => { a.wiki.error = wiki_message(e) },
+        }
+        return
+    }
+    match (try read_wiki_page(body, Clock.now_ms())) {
+        .Ok(p) => {
+            a.wiki.quotes = p.quotes.clone()
+            if p.quotes.is_empty() { a.wiki.error = "This page has no quotes the app can read. Try another result." }
+        },
+        .Err(e) => { a.wiki.error = wiki_message(e) },
+    }
+}
+
+priv fn wiki_message(e: FindError) -> str {
+    match e {
+        .Malformed => "Wikiquote sent an answer this app could not read.",
+        .Refused => "Wikiquote refused the request. Try again in a minute.",
+    }
+}
+
+pub fn App.wiki_failed(mut a: App, reason: str, status: u32) {
+    a.wiki.loading = false
+    a.wiki.error = if a.host.online { http_message(reason, status) } else { "You are offline. Wikiquote needs a network connection. Your own quotes still work." }
+}

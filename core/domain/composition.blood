@@ -1,0 +1,268 @@
+/// The composition: one background, zero or one quote, and a reusable `Style`.
+/// Lengths are thousandths of the output's shorter side and positions are fractions,
+/// so preview and export lay out the same way at any resolution.
+namespace qw
+
+@derive(std.Json, Eq)
+pub struct TextStyle {
+    pub family: str = "Lora"
+    /// Thousandths of the shorter side.
+    pub size: f64 = 60.0
+    pub weight: u32 = 500
+    pub italic: bool = false
+    pub color: str = "#ffffff"
+    pub opacity: f64 = 1.0
+    /// Letter spacing in thousandths of the font size.
+    pub spacing: f64 = 0.0
+}
+
+@derive(std.Json, Eq)
+pub struct Style {
+    pub text: TextStyle = TextStyle {}
+    pub author: TextStyle = TextStyle { family: "Inter", size: 38.0, weight: 400, opacity: 0.85 }
+    pub show_author: bool = true
+    pub align: str = "center"
+    pub line_height: f64 = 1.35
+    /// Widest text line, as a fraction of the width between the margins.
+    pub max_width: f64 = 0.85
+    /// Position of the text block between the margins: 0 is left or top, 1 is right or bottom.
+    pub x: f64 = 0.5
+    pub y: f64 = 0.5
+    pub shadow: f64 = 0.5
+    pub shadow_color: str = "#000000"
+    pub outline: f64 = 0.0
+    pub outline_color: str = "#000000"
+    pub box_color: str = "#000000"
+    pub box_opacity: f64 = 0.0
+    pub box_padding: f64 = 40.0
+    pub box_radius: f64 = 24.0
+    /// Picks text, shadow and box colors from the pixels behind the text.
+    pub auto_contrast: bool = true
+    /// `fill`, `fit` or `crop`. `crop` shows source pixels at their own size.
+    pub fit: str = "fill"
+    pub zoom: f64 = 1.0
+    pub pan_x: f64 = 0.5
+    pub pan_y: f64 = 0.5
+    pub brightness: f64 = 0.0
+    pub contrast: f64 = 0.0
+    pub saturation: f64 = 0.0
+    pub grayscale: bool = false
+    pub blur: f64 = 0.0
+    pub darken: f64 = 0.0
+    pub lighten: f64 = 0.0
+    pub vignette: f64 = 0.0
+    /// Dark gradient rising from the bottom edge.
+    pub shade: f64 = 0.0
+    pub width: u32 = 1080
+    pub height: u32 = 2400
+    pub safe_area: bool = false
+    /// Safe-area insets, as fractions of the height and width.
+    pub safe_top: f64 = 0.12
+    pub safe_bottom: f64 = 0.10
+    pub safe_side: f64 = 0.05
+}
+
+@derive(std.Json, Eq)
+pub struct Backdrop {
+    /// `image`, `solid` or `gradient`.
+    pub kind: str = "gradient"
+    pub from: str = "#1f2a44"
+    pub to: str = "#6b4a5e"
+    /// Degrees clockwise. 0 runs from top to bottom.
+    pub angle: f64 = 20.0
+}
+
+/// A ready-made pair of colors.
+pub struct Fade {
+    pub id: str
+    pub name: str
+    pub from: str
+    pub to: str
+}
+
+pub const FADES: [Fade; 12] = [
+    Fade { id: "dusk", name: "Dusk", from: "#1f2a44", to: "#6b4a5e" },
+    Fade { id: "night", name: "Night", from: "#0b1026", to: "#2b3a67" },
+    Fade { id: "graphite", name: "Graphite", from: "#15181c", to: "#4b535c" },
+    Fade { id: "forest", name: "Forest", from: "#12302b", to: "#5f8f7b" },
+    Fade { id: "ocean", name: "Ocean", from: "#0b2b40", to: "#3f88a5" },
+    Fade { id: "ember", name: "Ember", from: "#2a0f14", to: "#b5453a" },
+    Fade { id: "sunset", name: "Sunset", from: "#3b1f4a", to: "#e07a5f" },
+    Fade { id: "lavender", name: "Lavender", from: "#4a3f6b", to: "#b8a9d9" },
+    Fade { id: "rose", name: "Rose", from: "#7b3f55", to: "#f2c6c2" },
+    Fade { id: "sand", name: "Sand", from: "#b08968", to: "#ede0d4" },
+    Fade { id: "mint", name: "Mint", from: "#2f6f62", to: "#cdeae0" },
+    Fade { id: "sky", name: "Sky", from: "#3d6fa8", to: "#cfe3f2" },
+]
+
+/// Whether `b` shows the colors of `f`. The angle is the user's own.
+pub fn Backdrop.shows(b: Backdrop, f: Fade) -> bool { b.kind == "gradient" && b.from == f.from && b.to == f.to }
+
+@derive(std.Json, Eq)
+pub struct Composition {
+    pub wallpaper: Option<Wallpaper> = .None
+    pub backdrop: Backdrop = Backdrop {}
+    pub quote_id: str = ""
+    pub quote: str = ""
+    pub author: str = ""
+    /// Page the quote came from. Wikiquote asks for this credit.
+    pub quote_url: str = ""
+    /// `Quote.source`, for the credit of a Mastodon post.
+    pub quote_source: str = ""
+    pub style: Style = Style {}
+    /// Prints the image credit in the bottom margin.
+    pub credit_on_image: bool = false
+}
+
+/// A composition that the user keeps. It never changes. A changed one is saved beside it.
+@derive(std.Json, Eq)
+pub struct Saved {
+    pub id: str = ""
+    pub created: u64 = 0
+    pub comp: Composition = Composition {}
+}
+
+/// `s` for a backup. An image of this phone cannot be reached from another one, so the colors take its place.
+pub fn Saved.portable(s: Saved) -> Saved {
+    let out = s.clone()
+    if s.comp.wallpaper is .Some(w) { if w.on_phone() {
+        out.comp.wallpaper = .None
+        if s.comp.backdrop.kind == "image" { out.comp.backdrop.kind = "gradient" }
+    } }
+    out
+}
+
+/// Per-side and total limits. 5120x2880 is 14.7 megapixels, 59 MB of RGBA.
+pub const MIN_SIDE: u32 = 64
+pub const MAX_SIDE: u32 = 8192
+/// Space between the text and the edges of the image, in the units of a text size.
+pub const MARGIN: f64 = 60.0
+pub const DEFAULT_MAX_MEGAPIXELS: u32 = 24
+
+pub fn dimensions_ok(w: u32, h: u32, max_mp: u32) -> bool {
+    w >= MIN_SIDE && h >= MIN_SIDE && w <= MAX_SIDE && h <= MAX_SIDE
+        && w.to_u64() * h.to_u64() <= max_mp.to_u64() * 1_000_000
+}
+
+/// `lo..hi`, and `lo` for NaN.
+pub fn bound(v: f64, lo: f64, hi: f64) -> f64 {
+    if v >= lo { if v > hi { hi } else { v } } else { lo }
+}
+
+priv fn one_of(v: str, options: [str], fallback: str) -> str {
+    for o in options { if o == v { return v.clone() } }
+    fallback.clone()
+}
+
+/// A font in the package. Weights outside the range are drawn as the nearest one, and a family without italic stays upright.
+@derive(Show)
+pub struct FontFamily {
+    pub name: str
+    pub lightest: u32
+    pub heaviest: u32
+    pub italic: bool
+}
+
+pub const FONTS: [FontFamily; 13] = [
+    FontFamily { name: "Lora", lightest: 400, heaviest: 700, italic: true },
+    FontFamily { name: "Playfair Display", lightest: 400, heaviest: 900, italic: true },
+    FontFamily { name: "Cormorant Garamond", lightest: 300, heaviest: 700, italic: true },
+    FontFamily { name: "Cinzel", lightest: 400, heaviest: 900, italic: false },
+    FontFamily { name: "Roboto Slab", lightest: 300, heaviest: 900, italic: false },
+    FontFamily { name: "Special Elite", lightest: 400, heaviest: 400, italic: false },
+    FontFamily { name: "Inter", lightest: 300, heaviest: 900, italic: true },
+    FontFamily { name: "Montserrat", lightest: 300, heaviest: 900, italic: true },
+    FontFamily { name: "Josefin Sans", lightest: 300, heaviest: 700, italic: true },
+    FontFamily { name: "Oswald", lightest: 300, heaviest: 700, italic: false },
+    FontFamily { name: "Caveat", lightest: 400, heaviest: 700, italic: false },
+    FontFamily { name: "Dancing Script", lightest: 400, heaviest: 700, italic: false },
+    FontFamily { name: "Grenze Gotisch", lightest: 300, heaviest: 900, italic: false },
+]
+
+/// The family `name`, or Lora when the app does not hold it.
+pub fn font_family(name: str) -> FontFamily {
+    // Families removed in 0.15.0 become the one that looks most like them.
+    let want: str = match name { "Roboto" | "Noto Sans" => "Inter", _ => name.clone() }
+    for f in FONTS { if f.name == want { return f.clone() } }
+    FONTS[0].clone()
+}
+
+pub fn TextStyle.normalized(t: TextStyle) -> TextStyle {
+    TextStyle {
+        family: font_family(t.family).name
+        size: bound(t.size, 8.0, 400.0)
+        weight: std.num.clamp(t.weight / 100 * 100, 100, 900)
+        italic: t.italic
+        color: color_or(t.color, "#ffffff")
+        opacity: bound(t.opacity, 0.0, 1.0)
+        spacing: bound(t.spacing, -100.0, 500.0)
+    }
+}
+
+/// Forces every value into its range. Stored compositions and events both pass through here,
+/// so the renderer never sees an invalid style.
+pub fn Style.normalized(s: Style, max_mp: u32) -> Style {
+    let n = s.clone()
+    n.text = s.text.normalized()
+    n.author = s.author.normalized()
+    n.align = one_of(s.align, ["left", "center", "right"], "center")
+    n.fit = one_of(s.fit, ["fill", "fit", "crop"], "fill")
+    n.line_height = bound(s.line_height, 0.8, 3.0)
+    n.max_width = bound(s.max_width, 0.2, 1.0)
+    n.x = bound(s.x, 0.0, 1.0)
+    n.y = bound(s.y, 0.0, 1.0)
+    n.shadow = bound(s.shadow, 0.0, 1.0)
+    n.shadow_color = color_or(s.shadow_color, "#000000")
+    n.outline = bound(s.outline, 0.0, 30.0)
+    n.outline_color = color_or(s.outline_color, "#000000")
+    n.box_color = color_or(s.box_color, "#000000")
+    n.box_opacity = bound(s.box_opacity, 0.0, 1.0)
+    n.box_padding = bound(s.box_padding, 0.0, 200.0)
+    n.box_radius = bound(s.box_radius, 0.0, 200.0)
+    n.zoom = bound(s.zoom, 1.0, 8.0)
+    n.pan_x = bound(s.pan_x, 0.0, 1.0)
+    n.pan_y = bound(s.pan_y, 0.0, 1.0)
+    n.brightness = bound(s.brightness, -1.0, 1.0)
+    n.contrast = bound(s.contrast, -1.0, 1.0)
+    n.saturation = bound(s.saturation, -1.0, 1.0)
+    n.blur = bound(s.blur, 0.0, 100.0)
+    n.darken = bound(s.darken, 0.0, 1.0)
+    n.lighten = bound(s.lighten, 0.0, 1.0)
+    n.vignette = bound(s.vignette, 0.0, 1.0)
+    n.shade = bound(s.shade, 0.0, 1.0)
+    n.safe_top = bound(s.safe_top, 0.0, 0.4)
+    n.safe_bottom = bound(s.safe_bottom, 0.0, 0.4)
+    n.safe_side = bound(s.safe_side, 0.0, 0.4)
+    if !dimensions_ok(s.width, s.height, max_mp) {
+        n.width = 1080
+        n.height = 1920
+    }
+    n
+}
+
+pub fn Backdrop.normalized(b: Backdrop) -> Backdrop {
+    Backdrop {
+        kind: one_of(b.kind, ["image", "solid", "gradient"], "gradient")
+        from: color_or(b.from, "#1f2a44")
+        to: color_or(b.to, "#6b4a5e")
+        angle: bound(b.angle, 0.0, 360.0)
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' { return .Some((l - 'a').to_u32() + 10) }
+    .None
+}
+
+/// `#rrggbb` as `0xRRGGBB`.
+pub fn parse_color(s: str) -> Option<u32> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let v: u32 = 0
+    for i in 1..7 { v = v * 16 + hex_digit(s.byte(i))? }
+    .Some(v)
+}
+
+pub fn color_or(s: str, fallback: str) -> str { if parse_color(s).is_some() { s.clone() } else { fallback.clone() } }
+

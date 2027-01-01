@@ -1,0 +1,132 @@
+/// Images and the wallpaper dialogs.
+namespace qw.native
+
+priv fn shapes() -> Vec<Choice> { [choice("any", "Any shape"), choice("portrait", "Portrait"), choice("landscape", "Landscape"), choice("square", "Square")] }
+
+fn Native.images_page(m: Native, mut v: ui.View<Msg>) {
+    let a = m.app
+    let d = a.images
+    let sources: Vec<Choice> = [choice("all", "All images"), choice("favorites", "Favorites"), choice("single", "Added one by one")]
+    let any = !a.data.library.items.is_empty()
+    let busy = false
+    for r in a.data.repos {
+        if r.kind == .Wallpapers && r.enabled {
+            any = true
+            sources.push(choice("repo:${r.id}", r.name))
+            if a.reading(r.id) { busy = true }
+        }
+    }
+    m.tabs(mut v, m.body_w(), [
+        Item { key: "images", label: "Images", msg: act("go", "images"), on: !d.saved }, Item { key: "saved", label: "Saved wallpapers", msg: act("saved"), on: d.saved },
+    ])
+    if d.saved {
+        m.saved_page(mut v)
+        return
+    }
+    if !any {
+        m.empty(mut v, "No images yet", "", [item("Add images", .Primary, act("images_new"))])
+        return
+    }
+    m.buttons(mut v, "tools", m.body_w(), [item("Add images", .Primary, act("images_new"))])
+    m.field(mut v, "query", "Search images", true)
+    v.row("filters", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+        m.select(mut v, "source", "source", "", "Source", d.source, sources)
+        m.select(mut v, "orient", "orient", "", "Shape", d.orient, shapes())
+    }
+    for r in a.data.repos {
+        if r.kind == .Wallpapers && r.enabled && !r.error.is_empty() && (d.source == "all" || d.source == "repo:${r.id}") { m.alert(mut v, "error.${r.id}", "${r.name}: ${r.error}") }
+    }
+    if !d.items.is_empty() { m.tiles(mut v, d.items, "details") } else if busy { m.waiting(mut v, 3) } else {
+        m.empty(mut v, "No images here", if d.query.is_empty() && d.orient == "any" { if d.source == "favorites" { "Tap the heart on an image to keep it here." } else { "Choose another source, or add images." } } else { "Change the search or the shape." }, [])
+    }
+}
+
+/// Empty tiles while a folder or list is read.
+fn Native.waiting(m: Native, mut v: ui.View<Msg>, rows: u64) {
+    let g = m.grid()
+    v.col("waiting", ui.Box { gap: GAP }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { h: .Hug, gap: GAP }) { mut v =>
+                for i in 0..g.cols {
+                    let st = v.style(ui.Style { bg: .Some(rgb(m.look.sunk)), radius: 10.0 })
+                    v.rect("ghost.$i", ui.Box { w: .Fixed { pt: g.w }, h: .Fixed { pt: g.h }, style: st })
+                }
+            }
+        }
+    }
+    v.describe(0, "Loading")
+}
+
+priv fn Native.fact(m: Native, mut v: ui.View<Msg>, name: str, value: str, url: str) {
+    if value.is_empty() { return }
+    v.col("fact.$name", ui.Box { gap: 0.0 }) { mut v =>
+        m.para(mut v, "name", name, 13.0, m.look.soft, ui.FACE_REGULAR)
+        if qw.safe_url(url).is_empty() {
+            m.body(mut v, "value", value)
+        } else {
+            let shown = clip(mut v, value, m.body_w() - 24.0, ui.Font.sized(m.sp(16.0), ui.FACE_REGULAR))
+            m.button(mut v, "value", shown, .Text, .Hug, .Link { url: url.clone() })
+            v.describe(0, "Opens in the browser")
+        }
+    }
+}
+
+fn Native.details_sheet(m: Native, mut v: ui.View<Msg>, key: str, id: str) {
+    let a = m.app
+    let .Some(w) = a.wallpaper(id) else {
+        m.sheet(mut v, key, "Wallpaper", act("close")) { mut v => m.body(mut v, "gone", "This wallpaper is no longer available.") }
+        return
+    }
+    let title = clip(mut v, if w.title.is_empty() { "Wallpaper" } else { w.title }, m.body_w() - 60.0, ui.Font.sized(m.sp(19.0), ui.FACE_SEMIBOLD))
+    m.sheet(mut v, key, title, act("close")) { mut v =>
+        let l = w.terms()
+        let pw = m.body_w()
+        let ph = m.sheet_h() * 0.55
+        // A picture of unknown size gets a 3:2 frame.
+        let iw = if w.width > 0 { w.width.to_f32() } else { 3.0 }
+        let ih = if w.height > 0 { w.height.to_f32() } else { 2.0 }
+        let k = std.num.min<f32>(pw / iw, ph / ih)
+        v.row("shot", ui.Box { h: .Hug, justify: .Center }) { mut v => m.photo(mut v, "l:${w.id}", iw * k, ih * k, 10.0) }
+        v.describe_image(w.title)
+        v.row("main", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            m.heart_button(mut v, id, a.data.library.has(id))
+            if l.usable() { m.button(mut v, "use", "Make wallpaper", .Primary, .Fill, act("compose", id)) }
+        }
+        if !l.usable() { m.alert(mut v, "locked", "The license of this image is missing or does not allow changes, so it cannot be used in a wallpaper or downloaded.") }
+        m.fact(mut v, "Creator", w.author, w.author_url)
+        m.fact(mut v, "License", if w.provider == "web" { "Not checked. You chose this address." } else if l == .Own { "Your own image" } else { w.license.clone() }, w.license_url)
+        if w.width > 0 { m.fact(mut v, "Resolution", "${w.width} × ${w.height}", "") }
+        m.fact(mut v, "Source", qw.provider_name(a, w.provider), w.source_url)
+        m.fact(mut v, "About", w.description, "")
+        if l.needs_credit() { m.note(mut v, "credit", "This license requires credit. QuoteWall adds a credit file to exports.") }
+        if a.data.library.find(id) is .Some(i) {
+            let f = a.data.library.items[i]
+            if f.copy.needs_notice() { m.body(mut v, "copy", f.copy.label()) }
+            m.alert(mut v, "failed", f.error)
+            if l.usable() && !w.built_in() && f.copy is .Remote | .Failed | .Unavailable { m.button(mut v, "download", if f.copy == .Remote { "Download" } else { "Try again" }, .Plain, .Hug, act("download", id)) }
+            if f.copy == .Offline && !w.on_phone() { m.button(mut v, "drop", "Remove local copy (${qw.megabytes(f.bytes.to_f64())})", .Plain, .Hug, act("drop_copy", id)) }
+        }
+    }
+}
+
+fn Native.pick_wallpaper_sheet(m: Native, mut v: ui.View<Msg>, key: str) {
+    m.sheet(mut v, key, "Choose a wallpaper", act("close")) { mut v =>
+        m.buttons(mut v, "tools", m.body_w(), [item("All images", .Plain, act("go", "images")), item("Add an image", .Plain, act("add_image")), item("Gradient", .Plain, act("gradient")), item("No image", .Plain, act("wallpaper_none"))])
+        let items = m.grid_items()
+        if items.is_empty() { m.note(mut v, "none", "Your images appear here.") } else { m.tiles(mut v, items, "compose") }
+    }
+}
+
+/// The three ways to bring images.
+fn Native.add_images_sheet(m: Native, mut v: ui.View<Msg>, key: str, error: str) {
+    m.sheet(mut v, key, "Add images", act("close")) { mut v =>
+        m.heading(mut v, "phone", "From this phone", 16.0)
+        m.buttons(mut v, "phone-tools", m.body_w(), [item("Choose an image", .Plain, act("add_image")), item("Choose a folder", .Plain, act("folder_pick"))])
+        m.note(mut v, "phone-note", "A folder includes the folders inside it.")
+        m.heading(mut v, "web", "From the web", 16.0)
+        m.alert(mut v, "error", error)
+        m.field(mut v, "urls", "Image addresses, one per line")
+        m.note(mut v, "web-note", "JPEG, PNG or WebP")
+        m.finish(mut v, "Add addresses", submit("web_add", ""))
+    }
+}

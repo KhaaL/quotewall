@@ -1,0 +1,69 @@
+/// The file format of a quote collection, as the app shows and saves it.
+/// `docs/providers.md` describes it, and `examples/quotes.schema.json` holds `QUOTES_JSON_SCHEMA`.
+namespace qw
+
+/// Name, whether it is required, and meaning.
+pub const QUOTE_FIELDS: [(str, bool, str); 9] = [
+    ("schemaVersion", true, "The number 1. Required on a web server, optional in a file on this device."),
+    ("name", false, "Name of the collection. Used when you enter none. Web only."),
+    ("quotes", true, "The list of quotes, at most 5000."),
+    ("text", true, "The quote itself, at most 20,000 bytes. \\n makes a line break."),
+    ("author", false, "Who said or wrote it."),
+    ("source", false, "Book, speech or other origin."),
+    ("url", false, "An https:// page about the quote."),
+    ("language", false, "Code such as en or sv."),
+    ("tags", false, "A list of words."),
+]
+
+pub const QUOTES_SAMPLE: str = "{
+  \"schemaVersion\": 1,
+  \"name\": \"My quotes\",
+  \"quotes\": [
+    {
+      \"text\": \"Well begun is half done.\",
+      \"author\": \"Proverb\",
+      \"tags\": [\"work\"]
+    },
+    {
+      \"text\": \"Borta bra men hemma bäst.\",
+      \"author\": \"Swedish proverb\",
+      \"source\": \"Traditional\",
+      \"url\": \"https://example.org/proverbs\",
+      \"language\": \"sv\",
+      \"tags\": [\"home\", \"travel\"]
+    }
+  ]
+}
+"
+
+pub const QUOTES_SAMPLE_CSV: str = "quote,author,source,url,language,tags\r\nWell begun is half done.,Proverb,,,en,work\r\n\"Away is good, but home is best.\",Swedish proverb,Traditional,https://example.org/proverbs,en,\"home, travel\"\r\n"
+
+pub const QUOTES_JSON_SCHEMA: str = "{
+  \"$$schema\": \"https://json-schema.org/draft/2020-12/schema\",
+  \"title\": \"QuoteWall quote collection\",
+  \"type\": \"object\",
+  \"required\": [\"schemaVersion\", \"quotes\"],
+  \"properties\": {
+    \"schemaVersion\": { \"const\": 1 },
+    \"name\": { \"type\": \"string\", \"maxLength\": 120 },
+    \"quotes\": {
+      \"type\": \"array\",
+      \"minItems\": 1,
+      \"maxItems\": 5000,
+      \"items\": {
+        \"type\": \"object\",
+        \"required\": [\"text\"],
+        \"properties\": {
+          \"id\": { \"type\": \"string\", \"description\": \"Optional. Unique in the file.\" },
+          \"text\": { \"type\": \"string\", \"minLength\": 1, \"maxLength\": 20000 },
+          \"author\": { \"type\": \"string\" },
+          \"source\": { \"type\": \"string\" },
+          \"url\": { \"type\": \"string\", \"pattern\": \"^https://\" },
+          \"language\": { \"type\": \"string\" },
+          \"tags\": { \"type\": \"array\", \"items\": { \"type\": \"string\" } }
+        }
+      }
+    }
+  }
+}
+"

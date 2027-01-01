@@ -1,0 +1,83 @@
+/// Wikiquote answers, made up in the documented shapes, and the quote format.
+namespace qw
+
+/// A page as MediaWiki's parser writes it. `^` stands for a double quotation mark.
+priv fn wiki_body(title: str, category: str, markup: str) -> str {
+    let text = std.text.replace(std.text.replace(markup, "^", "\\\""), "\n", "\\n")
+    "{\"parse\":{\"title\":\"$title\",\"pageid\":7,\"text\":\"$text\",\"categories\":[{\"sortkey\":\"\",\"category\":\"$category\"}]}}"
+}
+
+const PERSON: str = "<div class=^mw-content-ltr mw-parser-output^><style>.a{}</style><!-- <ul><li>One two three hidden.</li></ul> -->
+<figure class=^mw-default-size^><ul><li>Not this caption please.</li></ul></figure><p><b>Ann Bell</b> was a writer.</p>
+<ul><li><a href=^#Sourced^>Only a link here</a></li></ul>
+<div class=^mw-heading mw-heading2^><h2 id=^uotes^>Quotes</h2><span class=^mw-editsection^>[<a href=^/w/index.php^>edit</a>]</span></div>
+<ul><li>The sea <b>keeps</b> no&#160;diary &amp; <a href=^/wiki/Tide^>the tide</a> tells nothing.<sup id=^cite_ref-1^ class=^reference^><a href=^#cite_note-1^>[1]</a></sup>
+<ul><li><i>Letters</i> (1901), p. 4<ul><li>Deeper remark.</li></ul></li><li>Second note, ignored.</li></ul></li></ul>
+<h3><span class=^mw-headline^>The Harbour (1910)</span></h3>
+<ul><li>“First line of it,<br />second line of it.”</li><li>Short one</li></ul>
+<h2>Misattributed</h2><h3>Deeper heading</h3><ul><li>Never said this at all.</li></ul>
+<h2>Quotes about Bell</h2><ul><li>She was a good writer.</li></ul>
+<h2>Last words</h2><ul><li>Close the window, it rains.</li></ul>
+<h2>External links</h2><ul><li>See the archive of letters here.</li></ul></div>"
+
+test "wikiquote: quotes of a person, without captions, notes and foreign sections" {
+    let p = read_wiki_page(wiki_body("Ann Bell (writer)", "1870_births", PERSON), 5) ?? WikiPage {}
+    assert p.quotes.len() == 3
+    let a = p.quotes[0]
+    assert a.text == "The sea keeps no diary & the tide tells nothing."
+    assert a.author == "Ann Bell" && a.source == "Letters (1901), p. 4"
+    assert a.url == "https://en.wikiquote.org/wiki/Ann_Bell_%28writer%29" && a.id == "wiki:7:0"
+    assert p.quotes[1].text == "First line of it,\nsecond line of it." && p.quotes[1].source == "The Harbour (1910)"
+    assert p.quotes[2].text == "Close the window, it rains."
+}
+
+test "wikiquote: a theme page names each author" {
+    let markup = "<h2>Quotes</h2><ul><li>Patience is a long road.<ul><li><a href=^/wiki/Ann_Bell^>Ann Bell</a>, in <i>Letters</i> (1901)</li></ul></li><li>Roads are made of patience.<ul><li><i><a href=^/wiki/Roads^>Roads</a></i>, chapter 1</li></ul></li><li>Nobody knows who said this.</li></ul>"
+    let p = read_wiki_page(wiki_body("Patience", "Virtues", markup), 5) ?? WikiPage {}
+    assert p.quotes.len() == 3
+    assert p.quotes[0].author == "Ann Bell" && p.quotes[0].source == "in Letters (1901)"
+    assert p.quotes[1].author == "" && p.quotes[1].source == "Roads, chapter 1"
+    assert p.quotes[2].author == "" && p.quotes[2].source == "Patience"
+}
+
+test "wikiquote: search" {
+    let hits = read_wiki_hits("{\"batchcomplete\":true,\"query\":{\"search\":[{\"ns\":0,\"title\":\"Sea\",\"snippet\":\"The <span class=\\\"searchmatch\\\">sea</span> &quot;x&quot;\"}]}}") ?? []
+    assert hits.len() == 1 && hits[0].title == "Sea" && hits[0].about == "The sea \"x\""
+    assert wikiquote_search_url(" a b ").ends_with("srsearch=a%20b")
+    assert (try read_wiki_hits("{\"error\":{\"code\":\"ratelimited\"}}")) is .Err(.Refused)
+}
+
+test "damaged and cut answers never crash a reader" {
+    let rng = Rng.new(11)
+    for body in [wiki_body("Ann Bell", "1870_births", PERSON)] {
+        for _ in 0..150 {
+            let b = std.bytes.of_str(body)
+            for _ in 0..3 { b[rng.pick(b.len(), .None) ?? 0] = (32 + (rng.pick(90, .None) ?? 0)).to_u8() }
+            b.truncate((rng.pick(b.len(), .None) ?? 0) + 1)
+            let s = std.text.from_utf8_lossy(b)
+            let _ = try read_wiki_hits(s)
+            if (try read_wiki_page(s, 5)) is .Ok(page) { for q in page.quotes { assert !q.text.is_empty() } }
+        }
+    }
+    // Markup damaged inside a valid answer.
+    for _ in 0..200 {
+        let b = std.bytes.of_str(PERSON)
+        for _ in 0..4 { b[rng.pick(b.len(), .None) ?? 0] = (35 + (rng.pick(56, .None) ?? 0)).to_u8() }
+        let s = std.text.from_utf8_lossy(b).replace("\\", "/")
+        let _ = try read_wiki_page(wiki_body("Ann Bell", "x", s), 5)
+    }
+}
+
+test "the documented quote format reads back, as JSON and as CSV" {
+    let r = Repo { id: "r1", kind: .Quotes, url: "https://example.org/q.json" }
+    assert (try read_remote_quotes(mut r, QUOTES_SAMPLE, 9)).is_ok()
+    assert r.name == "My quotes" && r.quotes.len() == 2
+    let q = r.quotes[1]
+    assert q.source == "Traditional" && q.url == "https://example.org/proverbs" && q.language == "sv" && q.tags == ["home", "travel"]
+    for f in [("a.json", QUOTES_SAMPLE), ("a.csv", QUOTES_SAMPLE_CSV)] {
+        let l = Repo { id: "r2", kind: .Quotes, url: "" }
+        assert (try read_quote_file(mut l, f.0, f.1, 9)).is_ok()
+        assert l.is_file() && l.name == f.0 && l.quotes.len() == 2 && l.quotes[1].tags == ["home", "travel"] && l.quotes[1].url == q.url
+    }
+    assert (try std.json.Doc.parse(QUOTES_JSON_SCHEMA)).is_ok()
+}

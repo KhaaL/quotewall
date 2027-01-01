@@ -1,0 +1,536 @@
+/// Wikiquote, Mastodon, image sources and the user's own files, through the in-memory host.
+namespace qw
+
+priv fn asked(h: FakeHost) -> str {
+    let out: str = ""
+    for c in h.sent { if c is .Http { id, url, .. } { out = "$id $url" } }
+    out
+}
+
+const PAGE_BODY: str = "{\"parse\":{\"title\":\"Sea\",\"pageid\":3,\"text\":\"<h2>Quotes</h2><ul><li>The sea is never still.<ul><li><a href=\\\"/wiki/Ann\\\">Ann</a>, Letters</li></ul></li></ul>\",\"categories\":[]}}"
+
+test "wikiquote: search, open, compose, credit and copy" {
+    let h = ready_host()
+    let _ = h.act("wiki_start")
+    assert h.app.screen == "quotes" && h.app.quotes.scope == "wikiquote"
+    h.answer = "{\"query\":{\"search\":[{\"title\":\"Sea\",\"snippet\":\"\"}]}}"
+    let _ = h.submit("wiki_find", "", [Pair { k: "wiki", v: "sea" }])
+    assert h.app.wiki.hits.len() == 1 && h.app.wiki.searched
+    h.answer = PAGE_BODY.clone()
+    let _ = h.act("wiki_open", "Sea")
+    assert h.app.wiki.quotes.len() == 1
+    let id = h.app.wiki.quotes[0].id.clone()
+    let _ = h.act("quote_adopt", id)
+    assert h.app.data.book.quotes.len() == 3
+    let kept = h.app.data.book.quotes[2].clone()
+    assert kept.author == "Ann" && kept.url == "https://en.wikiquote.org/wiki/Sea"
+    // Editing keeps the origin.
+    let _ = h.submit("quote_save", kept.id, [Pair { k: "text", v: "The sea is never still" }])
+    assert h.app.data.book.quotes[2].url == kept.url
+    let _ = h.act("quote_use", id)
+    let note = credits(h.app.editor.comp)
+    assert note.contains("Wikiquote") && note.contains(kept.url) && note.contains("CC BY-SA 4.0")
+    let _ = h.act("quote_none")
+    assert credits(h.app.editor.comp).is_empty()
+    let _ = h.act("wiki_back")
+    assert h.app.wiki.page.is_empty() && h.app.wiki.hits.len() == 1
+    h.answer = ""
+    let _ = h.act("wiki_open", "Sea")
+    assert !h.app.wiki.error.is_empty() && !h.app.wiki.loading
+    let _ = h.act("set", "wikiquote", "false")
+    assert h.app.quotes.scope == "all" && h.app.wiki.hits.is_empty()
+}
+
+test "a quote file on this device is a source, picked again to refresh, and survives a backup" {
+    let h = ready_host()
+    let _ = h.act("repo_new", "quotes")
+    let _ = h.act("repo_file")
+    assert h.sent.find_index({ c => c is .Pick { .. } }).is_some()
+    let file: Vec<Pair> = [Pair { k: "name", v: "mine.csv" }]
+    let _ = h.send(Event { act: "file_text", id: "repo_file", value: "words\nx", fields: file.clone() })
+    assert h.app.dialog is .AddRepo { .. } && h.app.data.repos.is_empty()
+    let _ = h.send(Event { act: "file_text", id: "repo_file", value: "quote,author\nOne quote,Ann\n", fields: file.clone() })
+    assert h.app.dialog == .None && h.app.data.repos.len() == 1 && h.app.data.repos[0].name == "mine.csv"
+    let id = h.app.data.repos[0].id.clone()
+    let _ = h.act("repo_refresh", id)
+    let _ = h.send(Event { act: "file_text", id: "repo:$id", value: "quote\nOne quote\nTwo quotes\n", fields: file.clone() })
+    assert h.app.data.repos[0].quotes.len() == 2 && h.app.data.book.quotes.len() == 2
+    // The same file name replaces the source.
+    let _ = h.send(Event { act: "file_text", id: "repo_file", value: "quote\nThree\n", fields: file })
+    assert h.app.data.repos.len() == 1 && h.app.data.repos[0].quotes.len() == 1
+    let _ = h.act("backup")
+    let saved: str = ""
+    for c in h.sent { if c is .SaveText { text, .. } { saved = text.clone() } }
+    let b = read_backup(saved) ?? Backup {}
+    assert b.repos.len() == 1 && b.repos[0].quotes.len() == 1
+}
+
+test "the quote format can be opened, copied and saved" {
+    let h = ready_host()
+    let _ = h.act("schema")
+    assert h.app.dialog is .Schema {}
+    for kind in ["json", "csv", "schema"] {
+        let _ = h.act("schema_save", kind)
+        assert h.sent[h.sent.len() - 1] is .SaveText { .. }
+    }
+}
+
+/// Answers the newest request of the source `id`.
+priv fn posts(mut h: FakeHost, id: str, body: str) { let _ = h.send(Event { act: "http_ok", id: "posts:$id", value: body.clone() }) }
+
+/// Starts the fetch of an account. The host's automatic answers are pushed aside.
+priv fn fetching(mut h: FakeHost) -> str {
+    h.app.gathers = []
+    let _ = h.act("repo_new", "quotes")
+    h.hold = true
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "@ann@x.org" }])
+    h.app.data.repos[0].id.clone()
+}
+
+const WHO: str = "{\"id\":\"42\",\"username\":\"ann\",\"display_name\":\"Ann\"}"
+
+test "a mastodon account is read page by page, and one post is drawn at random" {
+    let h = ready_host()
+    let id = fetching(mut h)
+    assert h.app.dialog == .None && h.app.data.repos[0].url == "https://x.org/@ann" && h.app.gathering(id)
+    assert asked(h).contains("lookup?acct=ann")
+    posts(mut h, id, WHO)
+    assert asked(h).contains("/accounts/42/statuses?limit=40")
+    posts(mut h, id, "[${post("9", "<p>The sea is never still.</p>")},${post("8", "<p>Hm</p>")}]")
+    // The last post was unusable, and the next page still starts after it.
+    assert asked(h).contains("&max_id=8") && h.app.data.repos[0].quotes.is_empty()
+    posts(mut h, id, "[${post("7", "<p>Every harbour keeps a list.</p>")}]")
+    posts(mut h, id, "[]")
+    let r = h.app.data.repos[0].clone()
+    assert !h.app.gathering(id) && r.name == "Ann" && r.quotes.len() == 2 && r.error.is_empty()
+    let _ = h.act("go", "quotes")
+    let _ = h.act("quote_scope", "", "repo:$id")
+    let _ = h.act("repo_random", id)
+    let first = h.app.editor.comp.quote.clone()
+    assert h.app.screen == "create" && !first.is_empty() && h.app.settings.random_quote == "repo:$id"
+    // Another draw never repeats the current one, here or in Create.
+    let _ = h.act("repo_random", id)
+    assert h.app.editor.comp.quote != first
+    let _ = h.act("random_quote")
+    assert h.app.editor.comp.quote == first
+    let note = credits(h.app.editor.comp)
+    assert note.contains("@ann@x.org") && note.contains("https://x.org/@ann/")
+    let _ = h.act("quote_adopt", h.app.editor.comp.quote_id.clone())
+    assert h.app.data.book.quotes[2].source == "Mastodon, @ann@x.org"
+    // The same account twice is refused, however it is written.
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "https://X.org/@ann" }])
+    assert h.app.dialog is .AddRepo { .. } && h.app.data.repos.len() == 1
+}
+
+test "a failed mastodon fetch keeps the earlier posts and says why" {
+    let h = ready_host()
+    let id = fetching(mut h)
+    let _ = h.send(Event { act: "http_err", id: "posts:$id", value: "status", n: 404.0 })
+    assert asked(h).contains("webfinger") && h.app.gathering(id)
+    let _ = h.send(Event { act: "http_err", id: "posts:$id", value: "status", n: 404.0 })
+    // The reason shows in the list, as a message, and in the empty collection.
+    assert h.app.data.repos[0].error.contains("does not know this account") && !h.app.gathering(id)
+    assert h.app.toast.contains("does not know this account") && h.app.repo_status(id).contains("does not know")
+    // Asking an empty source for a quote loads it.
+    let _ = h.act("repo_random", id)
+    assert h.app.gathering(id) && h.app.repo_status(id) == "Loading"
+    let n = h.sent.len()
+    let _ = h.act("repo_refresh", id)
+    assert h.sent.len() == n
+    posts(mut h, id, WHO)
+    posts(mut h, id, "[${post("9", "<p>The sea is never still.</p>")}]")
+    posts(mut h, id, "[]")
+    assert h.app.data.repos[0].quotes.len() == 1 && h.app.data.repos[0].error.is_empty()
+    let _ = h.act("repo_refresh", id)
+    posts(mut h, id, WHO)
+    let _ = h.send(Event { act: "http_err", id: "posts:$id", value: "status", n: 401.0 })
+    assert h.app.data.repos[0].quotes.len() == 1 && h.app.data.repos[0].error.contains("logged in")
+    let _ = h.act("repo_refresh", id)
+    posts(mut h, id, "<html>")
+    posts(mut h, id, "<html>")
+    assert h.app.data.repos[0].error.contains("may not run Mastodon")
+    // At most five pages, and a removed source ends its fetch.
+    let _ = h.act("repo_refresh", id)
+    posts(mut h, id, WHO)
+    for i in 0..5 { posts(mut h, id, "[${post("${90 - i}", "<p>The sea is never still.</p>")}]") }
+    assert !h.app.gathering(id) && h.app.data.repos[0].quotes.len() == 5
+    let _ = h.act("repo_refresh", id)
+    let _ = h.act("repo_remove", id, "confirmed")
+    posts(mut h, id, WHO)
+    assert !h.app.gathering(id)
+}
+
+test "an account whose domain differs from its server is found, and unusable posts are counted" {
+    let h = ready_host()
+    let id = fetching(mut h)
+    posts(mut h, id, "<html>")
+    assert asked(h).contains("https://x.org/.well-known/webfinger")
+    posts(mut h, id, "{\"links\":[{\"rel\":\"self\",\"href\":\"https://social.x.org/users/ann\"}]}")
+    assert asked(h).contains("https://social.x.org/api/v1/accounts/lookup?acct=ann")
+    posts(mut h, id, WHO)
+    assert asked(h).contains("https://social.x.org/api/v1/accounts/42/statuses")
+    posts(mut h, id, "[${post("9", "<p>Hm</p>")}]")
+    assert asked(h).contains("https://social.x.org/") && asked(h).contains("max_id=9")
+    posts(mut h, id, "[]")
+    assert h.app.data.repos[0].error.contains("1 posts read") && h.app.data.repos[0].url == "https://x.org/@ann"
+}
+
+test "a mastodon source can read image descriptions instead of posts" {
+    let h = ready_host()
+    let id = fetching(mut h)
+    posts(mut h, id, WHO)
+    let _ = h.act("repo_alt", id)
+    assert !h.app.data.repos[0].alt_text && h.app.toast.contains("still loading")
+    let body = "[${post("9", "<p>The sea is never still.</p>", ",\"media_attachments\":[{\"type\":\"image\",\"description\":\"Every harbour keeps a list.\"}]")}]"
+    posts(mut h, id, body)
+    posts(mut h, id, "[]")
+    assert h.app.data.repos[0].quotes[0].text == "The sea is never still."
+    let _ = h.act("repo_alt", id)
+    assert h.app.data.repos[0].alt_text && h.app.data.repos[0].quotes.is_empty() && h.app.gathering(id)
+    posts(mut h, id, WHO)
+    assert asked(h).contains("only_media=true")
+    posts(mut h, id, body)
+    posts(mut h, id, "[]")
+    assert h.app.data.repos[0].quotes.len() == 1 && h.app.data.repos[0].quotes[0].text == "Every harbour keeps a list."
+    assert h.doc("repos").contains("\"alt_text\":true")
+    // The choice can also be made while adding.
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "@bo@x.org" }, Pair { k: "alt", v: "true" }])
+    assert h.app.data.repos[1].alt_text
+}
+
+test "each mastodon source has its own phrases that end a quote" {
+    let h = ready_host()
+    h.hold = true
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "@ann@mas.to" }, Pair { k: "alt", v: "true" }])
+    let id = h.app.data.repos[0].id.clone()
+    assert h.app.data.repos[0].cut.is_empty()
+    h.app.data.repos[0].cut = "Says Ann"
+    h.app.gathers[0].cut = "Says Ann"
+    posts(mut h, id, WHO)
+    let body = "[${post("9", "", ",\"media_attachments\":[{\"type\":\"image\",\"description\":\"Every harbour keeps a list. Says Ann at sea.\"}]")}]"
+    posts(mut h, id, body)
+    let _ = h.submit("repo_cut_save", id, [Pair { k: "cut", v: "" }])
+    assert h.app.dialog is .CutQuotes { error, .. } && error.contains("still loading")
+    posts(mut h, id, "[]")
+    assert h.app.data.repos[0].quotes[0].text == "Every harbour keeps a list."
+    // An emptied setting stays empty after a restart, and the account is read again.
+    let _ = h.act("repo_cut", id)
+    let _ = h.submit("repo_cut_save", id, [Pair { k: "cut", v: "" }])
+    assert h.app.dialog == .None && h.app.gathering(id)
+    h.boot()
+    assert h.app.data.repos[0].cut.is_empty()
+}
+
+const INCLUDED: str = "[{\"text\":\"Joy needs no defense.\",\"author\":null,\"tags\":[\"joy\"],\"source\":\"Old book\",\"url\":\"https://x.org/11\"},{\"text\":\"How long should you try? Until.\",\"author\":null,\"tags\":[]}]"
+
+test "the included quotes are a source that can only be switched off" {
+    let h = ready_host()
+    h.classics = INCLUDED.clone()
+    h.boot()
+    assert h.app.data.repos.len() == 1 && h.app.data.repos[0].quotes.len() == 2 && h.app.data.repos[0].is_included()
+    let q = h.app.data.repos[0].quotes[0].clone()
+    assert q.text == "Joy needs no defense." && q.author.is_empty() && q.tags == ["joy"] && q.url == "https://x.org/11" && q.source == "Old book"
+    // The stored document holds the switch, without the quotes.
+    assert h.doc("repos").contains("app:classics") && !h.doc("repos").contains("Joy needs")
+    h.sent = []
+    let _ = h.act("repo_remove", "classics", "confirmed")
+    let _ = h.act("repo_refresh", "classics")
+    assert h.app.data.repos.len() == 1 && h.sent.is_empty()
+    let _ = h.act("repo_random", "classics")
+    assert h.app.screen == "create" && !h.app.editor.comp.quote.is_empty()
+    let _ = h.act("repo_toggle", "classics")
+    h.boot()
+    assert h.app.data.repos.len() == 1 && !h.app.data.repos[0].enabled && h.app.data.repos[0].quotes.len() == 2
+    // A backup leaves the quotes out, and restoring one brings them back.
+    let _ = h.act("backup")
+    let saved: str = ""
+    for c in h.sent { if c is .SaveText { text, .. } { saved = text.clone() } }
+    assert !saved.contains("How long should")
+    h.app.dialog = .Restore { backup: read_backup(saved) ?? Backup {} }
+    let _ = h.act("restore", "", "replace")
+    assert h.app.data.repos.len() == 1 && !h.app.data.repos[0].enabled && h.app.data.repos[0].quotes.len() == 2
+    h.app.dialog = .Restore { backup: Backup {} }
+    let _ = h.act("restore", "", "replace")
+    assert h.app.data.repos.len() == 1 && h.app.data.repos[0].enabled && h.app.data.repos[0].quotes.len() == 2
+}
+
+test "a source of an older version leaves, and random quotes get another one" {
+    let h = ready_host()
+    h.app.data.repos = [
+        Repo { id: "r1", kind: .Quotes, url: "https://x.org/@ann", quotes: [Quote { id: "1", text: "The sea is never still." }] },
+        Repo { id: "old", kind: .Quotes, url: "app:old" },
+    ]
+    h.app.settings.random_quote = "repo:old"
+    h.app.save("repos")
+    h.app.save("settings")
+    let _ = h.act("close")
+    let bare = h.docs.clone()
+    h.classics = INCLUDED.clone()
+    h.boot()
+    assert [r.id.clone() for r in h.app.data.repos] == ["r1", "classics"] && !h.doc("repos").contains("app:old")
+    assert h.app.settings.random_quote == "repo:classics" && h.doc("settings").contains("repo:classics")
+    // A source that still exists is kept, also one that is switched off.
+    let _ = h.act("random_source", "quote", "repo:r1")
+    let _ = h.act("repo_toggle", "r1")
+    h.boot()
+    assert h.app.settings.random_quote == "repo:r1"
+    // Without included quotes, the user's own quotes are next.
+    h.docs = bare
+    h.classics = ""
+    h.boot()
+    assert h.app.data.repos.len() == 1 && h.app.settings.random_quote == "mine"
+}
+
+test "a missing or damaged file of included quotes changes nothing" {
+    let h = ready_host()
+    h.classics = INCLUDED[..40].clone()
+    h.boot()
+    assert h.app.data.repos.is_empty() && h.app.data.book.quotes.len() == 2 && read_included("classics", "").is_empty() && read_samples("{").is_empty()
+}
+
+const CLASSIC: str = "{\"schemaVersion\":1,\"license\":\"Public domain\",\"quotes\":[{\"text\":\"Things do not change; we change.\",\"author\":\"Henry David Thoreau\",\"source\":\"Walden, 1854\",\"url\":\"https://www.gutenberg.org/ebooks/205\",\"language\":\"en\",\"tags\":[\"change\"]}]}"
+const SAMPLE: str = "{\"schemaVersion\":1,\"wallpapers\":[{\"id\":\"dune\",\"title\":\"Dunes\",\"url\":\"wallpapers/dune.jpg\",\"thumbnail\":\"wallpapers/dune-thumb.jpg\",\"width\":1600,\"height\":2400,\"author\":\"QuoteWall project\",\"license\":\"CC0-1.0\"}]}"
+
+test "the sample wallpapers and the classics work without a network" {
+    let h = ready_host()
+    h.classics = CLASSIC.clone()
+    h.samples = SAMPLE.clone()
+    h.boot()
+    assert [r.name.clone() for r in h.app.data.repos] == ["Classics", "Samples"]
+    for r in h.app.data.repos { assert r.is_included() }
+    let q = h.app.data.repos[0].quotes[0].clone()
+    assert q.author == "Henry David Thoreau" && q.source == "Walden, 1854" && q.url == "https://www.gutenberg.org/ebooks/205" && q.language == "en"
+    let w = h.app.images.items[0].clone()
+    assert h.app.images.items.len() == 1 && w.id == "repo-wallpapers:dune" && w.original == "app:wallpapers/dune.jpg" && w.thumb == w.original && w.terms() == .Cc0
+    assert !h.doc("repos").contains("Dunes") && !h.doc("repos").contains("Things do not")
+    let _ = h.act("net", "", "false")
+    let _ = h.act("random_wallpaper")
+    assert h.app.editor.comp.wallpaper is .Some(x) && x.id == w.id
+    // A favorite needs no copy, and a backup keeps it, because every phone has the image.
+    let _ = h.act("favorite", w.id)
+    let _ = h.act("download", w.id)
+    assert h.images.is_empty() && h.app.data.library.items[0].copy == .Remote
+    h.sent = []
+    let _ = h.act("export")
+    let _ = h.act("backup")
+    let saved: str = ""
+    for c in h.sent { if c is .SaveText { text, .. } { saved = text.clone() } }
+    let b = read_backup(saved) ?? Backup {}
+    assert b.library.items.len() == 1 && b.repos.len() == 2
+    // Each source has its own switch, and the switch outlives a restart.
+    let _ = h.act("repo_toggle", "wallpapers")
+    let _ = h.act("repo_remove", "classics", "confirmed")
+    h.boot()
+    assert h.app.data.repos.len() == 2 && !h.app.data.repos[1].enabled && h.app.data.repos[0].enabled && h.app.images.items.is_empty()
+}
+
+test "an address of the app is refused when it comes from outside" {
+    let h = ready_host()
+    let _ = h.submit("repo_add", "wallpapers", [Pair { k: "url", v: "app:wallpapers" }])
+    assert h.app.data.repos.is_empty()
+    let r = Repo { id: "x", kind: .Wallpapers, url: "https://x.org/l.json" }
+    let list = std.text.replace(SAMPLE, "wallpapers/dune.jpg", "app:wallpapers/dune.jpg")
+    assert (try read_wallpapers(mut r, list, 1)).is_err() && r.wallpapers.is_empty()
+}
+
+priv fn image_urls(h: FakeHost) -> Vec<str> { [w.original.clone() for w in h.app.images.items] }
+
+test "web addresses become stored images, all of them or none" {
+    let h = ready_host()
+    let _ = h.act("images_new")
+    let _ = h.submit("web_add", "", [Pair { k: "urls", v: "https://x.org/a.jpg\nhttp://x.org/b.jpg" }])
+    assert h.app.dialog is .AddImages { urls, error } && urls.contains("a.jpg") && error.contains("http://x.org/b.jpg")
+    assert h.app.data.library.items.is_empty()
+    let _ = h.submit("web_add", "", [Pair { k: "urls", v: " \n " }])
+    assert h.app.dialog is .AddImages { error, .. } && !error.is_empty()
+    let _ = h.submit("web_add", "", [Pair { k: "urls", v: "Https://x.org/My%20lake.jpg?size=big\r\nhttps://x.org/b.png  https://x.org/b.png\nhttps://y.org/" }])
+    assert h.app.dialog == .None && h.app.data.library.items.len() == 3 && h.images.len() == 3
+    let f = h.app.data.library.items[0].clone()
+    assert f.wallpaper.title == "My lake" && f.wallpaper.original == "https://x.org/My%20lake.jpg?size=big"
+    assert f.copy == .Offline && f.wallpaper.width == 1200 && f.wallpaper.mime == "image/png" && f.wallpaper.terms() == .Own
+    assert h.app.data.library.items[2].wallpaper.title == "y.org" && h.app.images.items.len() == 3
+    let _ = h.submit("web_add", "", [Pair { k: "urls", v: "https://x.org/b.png" }])
+    assert h.app.dialog is .AddImages { error, .. } && error == "Already added."
+    let many: str = ""
+    for i in 0..MAX_WEB + 1 { many.push("https://z.org/$i.jpg ") }
+    let _ = h.submit("web_add", "", [Pair { k: "urls", v: many }])
+    assert h.app.dialog is .AddImages { .. } && h.app.data.library.items.len() == 3
+    // Its copy can go and come back. Removing the image asks first.
+    let _ = h.act("drop_copy", f.wallpaper.id)
+    assert h.images.len() == 2
+    let _ = h.act("favorite", f.wallpaper.id)
+    assert h.app.dialog is .Confirm { .. } && h.app.data.library.items.len() == 3
+    let _ = h.act("confirm")
+    assert h.app.data.library.items.len() == 2 && h.app.images.items.len() == 2
+}
+
+test "an address without an image says so and can be tried again" {
+    let h = ready_host()
+    h.download_error = "unsupported"
+    let _ = h.submit("web_add", "", [Pair { k: "urls", v: "https://x.org/page.html" }])
+    let f = h.app.data.library.items[0].clone()
+    assert f.copy == .Failed && f.error.contains("does not lead to") && h.app.images.items.len() == 1
+    h.download_error = ""
+    let _ = h.act("download", f.wallpaper.id)
+    assert h.app.data.library.items[0].copy == .Offline && h.app.images.items[0].width == 1200
+}
+
+const TWO: str = "{\"images\":[{\"url\":\"content://x/tree/d/document/b#2\",\"name\":\"Lake.view.jpg\",\"w\":3000,\"h\":4000,\"mime\":\"image/jpeg\"},{\"url\":\"content://x/tree/d/document/a#1\",\"name\":\"a.png\",\"w\":400,\"h\":300,\"mime\":\"image/png\"},{\"url\":\"https://x.org/c.jpg\",\"name\":\"c\",\"w\":4,\"h\":3}],\"left\":2}"
+
+/// Chooses a folder. Answers the id of its source.
+priv fn folder(mut h: FakeHost) -> str {
+    let _ = h.act("folder_pick")
+    let _ = h.send(Event { act: "folder", value: "content://x/tree/d", fields: [Pair { k: "name", v: "Walls" }] })
+    h.app.data.repos[h.app.data.repos.len() - 1].id.clone()
+}
+
+test "a folder is a source, read at every start, and knows what it measured" {
+    let h = ready_host()
+    h.folder = TWO.clone()
+    let id = folder(mut h)
+    assert h.app.screen == "images" && h.app.images.source == "repo:$id" && !h.app.reading(id)
+    // Only addresses inside the folder count.
+    assert image_urls(h) == ["content://x/tree/d/document/b#2", "content://x/tree/d/document/a#1"]
+    assert h.app.images.items[0].title == "Lake.view" && h.app.toast == "Walls: 2 images. 2 pictures could not be used"
+    let _ = h.act("orient", "", "landscape")
+    assert h.app.images.items.len() == 1
+    let _ = folder(mut h)
+    assert h.app.data.repos.len() == 1
+    let docs = h.docs.clone()
+    h.sent = []
+    h.boot()
+    let scan = h.sent.find_index({ c => c is .ScanFolder { .. } }) ?? 99
+    assert h.sent[scan] is .ScanFolder { url, known, .. } && url == "content://x/tree/d" && known.len() == 2 && known[0].v == "3000 4000 image/jpeg"
+    // Nothing changed, so nothing is said or saved.
+    assert h.app.toast.is_empty() && h.docs == docs && h.app.images.items.len() == 2
+    h.folder = "{\"images\":[],\"left\":1}"
+    let _ = h.act("repo_refresh", id)
+    assert h.app.images.items.is_empty() && h.app.data.repos[0].error.contains("hold no JPEG")
+    h.folder = TWO.clone()
+    let _ = h.act("repo_refresh", id)
+    assert h.app.data.repos[0].error.is_empty() && h.app.data.repos[0].wallpapers.len() == 2
+    // A card that is not connected keeps the list.
+    h.folder = ""
+    h.boot()
+    assert h.app.data.repos[0].wallpapers.len() == 2 && h.app.data.repos[0].error.contains("cannot be opened") && !h.app.reading(id)
+}
+
+test "a folder image works offline, and its favorite outlives the folder" {
+    let h = ready_host()
+    h.folder = TWO.clone()
+    let id = folder(mut h)
+    let _ = h.act("net", "", "false")
+    let first = h.app.images.items[0].id.clone()
+    let _ = h.act("compose", first)
+    assert h.app.export_block().is_empty()
+    let _ = h.act("favorite", first)
+    assert h.images == [first.clone()] && h.app.is_offline(first)
+    let _ = h.act("drop_copy", first)
+    let _ = h.act("drop_all", "", "confirmed")
+    assert h.images == [first.clone()]
+    let _ = h.act("backup")
+    let saved: str = ""
+    for c in h.sent { if c is .SaveText { text, .. } { saved = text.clone() } }
+    assert saved.contains("quotewall") && !saved.contains("content:")
+    let _ = h.act("repo_remove", id, "confirmed")
+    assert h.sent.contains(Cmd.DropFolder { url: "content://x/tree/d" }) && h.app.images.items.is_empty()
+    assert h.app.wallpaper(first).is_some() && provider_name(h.app, "repo:$id") == "Removed source"
+    // An answer that arrives after the removal changes nothing.
+    let _ = h.send(Event { act: "folder_ok", id, value: TWO.clone() })
+    assert h.app.data.repos.is_empty()
+}
+
+test "a picked image shows up in Images and in Favorites" {
+    let h = stocked_host()
+    let _ = h.act("images_new")
+    let _ = h.act("add_image")
+    assert h.app.dialog == .None && h.sent[h.sent.len() - 1] is .Pick { image: true, .. }
+    let _ = h.act("source", "", "repo:list")
+    let _ = h.send(Event { act: "file_image", id: "local:1", n: 9.0, fields: [Pair { k: "name", v: "me.jpg" }, Pair { k: "w", v: "30" }, Pair { k: "h", v: "40" }] })
+    assert h.app.images.source == "all" && h.app.images.items.len() == 4 && h.app.images.items[0].title == "me"
+    let _ = h.act("source", "", "single")
+    assert h.app.images.items.len() == 1
+    let _ = h.act("source", "", "all")
+    let _ = h.act("find", "", "p2")
+    assert h.app.images.items.len() == 1
+    let _ = h.act("repo_toggle", "list")
+    let _ = h.act("find", "", "")
+    assert h.app.images.items.len() == 1
+}
+
+test "data of version 0.9.0 opens: old favorites stay, the stored key is erased" {
+    let h = ready_host()
+    let old = Wallpaper { id: "commons:7", provider: "commons", title: "Lake", thumb: "https://u.org/330", preview: "https://u.org/1280", original: "https://u.org/full", width: 6000, height: 4000, license: "CC BY 4.0", author: "Ann" }
+    let lib = Library {}
+    let _ = lib.add(old, 5)
+    for d in [("library", std.json.encode(lib)), ("keys", "{\"openverse_id\":\"a\",\"openverse_secret\":\"mysecret\"}"), ("settings", "{\"theme\":\"dark\",\"commons_enabled\":true,\"nasa_enabled\":false,\"min_size\":\"1080\",\"random_wallpaper\":\"results\"}")] {
+        h.docs.retain { x => x.k != d.0 }
+        h.docs.push(Pair { k: d.0.clone(), v: d.1.clone() })
+    }
+    h.boot()
+    assert h.app.settings.theme == "dark" && h.app.data.library.items.len() == 1 && h.app.toast.is_empty()
+    assert h.doc("keys") == "{}"
+    assert old.source_for(1280) == "https://u.org/1280" && old.source_for(3840) == "https://u.org/full"
+    let _ = h.act("compose", "commons:7")
+    assert credits(h.app.editor.comp).contains("Ann")
+}
+
+test "events that come before the stored data wait for it" {
+    let h = ready_host()
+    let stored = h.docs.clone()
+    h.app = provide { Entropy.Fixed } { App.new() }
+    h.hold = true
+    assert h.act("go", "settings")
+    let _ = h.submit("repo_add", "wallpapers", [Pair { k: "url", v: "https://x.org/list.json" }])
+    // Nothing is saved over the documents that are still on their way.
+    assert h.docs == stored && h.app.data.repos.is_empty()
+    let _ = h.submit("boot", "", stored)
+    assert h.app.screen == "settings" && h.app.data.repos.len() == 1 && h.app.data.book.quotes.len() == 2 && h.app.early.is_empty()
+}
+
+test "Images can show only the favorites, and follows the heart" {
+    let h = stocked_host()
+    let _ = h.act("source", "", "favorites")
+    assert h.app.images.items.is_empty()
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("favorite", "repo-list:2")
+    assert h.app.images.items.len() == 2
+    let _ = h.act("favorite", "repo-list:1")
+    assert [w.id.clone() for w in h.app.images.items] == ["repo-list:2"]
+    // The source is gone, the favorite stays in view.
+    let _ = h.act("repo_remove", "list", "confirmed")
+    let _ = h.act("source", "", "favorites")
+    assert h.app.images.items.len() == 1
+    let _ = h.act("go", "favorites")
+    assert h.app.screen == "images"
+}
+
+/// A folder with images at three depths, addressed as Android does.
+const DEEP: str = "{\"images\":[{\"url\":\"content://x/tree/d/document/d%2Ftop.jpg#1\",\"name\":\"top.jpg\",\"w\":3000,\"h\":4000,\"mime\":\"image/jpeg\"},{\"url\":\"content://x/tree/d/document/d%2FBeach%2Fsand.jpg#1\",\"name\":\"sand.jpg\",\"w\":3000,\"h\":4000,\"mime\":\"image/jpeg\"},{\"url\":\"content://x/tree/d/document/d%2FBeach%2F2024%2Fsea.jpg#1\",\"name\":\"sea.jpg\",\"w\":3000,\"h\":4000,\"mime\":\"image/jpeg\"}],\"left\":0}"
+
+/// Titles that `n` random picks give, each once. Two picks in a row must differ.
+priv fn random_titles(mut h: FakeHost, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let last: str = ""
+    for _ in 0..n {
+        let _ = h.act("random_wallpaper")
+        let title = if h.app.editor.comp.wallpaper is .Some(w) { w.title.clone() } else { "" }
+        assert !title.is_empty() && title != last
+        if !out.contains(title) { out.push(title.clone()) }
+        last = title.clone()
+    }
+    out.sort()
+    out
+}
+
+test "a random wallpaper comes from every depth of a folder, also offline and after a restart" {
+    let h = ready_host()
+    h.folder = DEEP.clone()
+    let id = folder(mut h)
+    let _ = h.act("random_source", "wallpaper", "repo:$id")
+    let _ = h.act("net", "", "false")
+    assert random_titles(mut h, 40) == ["sand", "sea", "top"]
+    h.boot()
+    assert h.app.settings.random_wallpaper == "repo:$id"
+    assert random_titles(mut h, 40) == ["sand", "sea", "top"]
+}

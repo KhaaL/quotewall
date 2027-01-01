@@ -1,0 +1,15 @@
+/// The Android interface, drawn by Blood's own `ui` packages. It shows `qw.App` and turns touches
+/// into the events of `core/app`. `caps: []`: the phone is reached only through the
+/// commands and `Want` values that `native/android` carries out.
+Package {
+    name: "qw.native"
+    version: "0.20.0"
+    src: "."
+    deps: [
+        Dep { name: "qw" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    caps: []
+}

@@ -1,0 +1,327 @@
+/// Public posts of one Mastodon account as quotes. Anonymous reads of the account's own server.
+namespace qw
+
+/// Posts read per account: five requests of 40, the most a server gives at once.
+pub const MASTODON_PAGES: u64 = 5
+/// Characters. Longer posts, which some servers allow, do not fit on a wallpaper.
+const MAX_POST_CHARS: u64 = 1000
+const POST_SOURCE: str = "Mastodon, "
+
+/// `@name@server`, a bare `name@server`, or the address of a profile page.
+@derive(Eq)
+pub struct Handle {
+    pub name: str = ""
+    /// Server name, with a port when the address has one.
+    pub server: str = ""
+}
+
+pub fn Handle.text(h: Handle) -> str { "@${h.name}@${h.server}" }
+
+pub fn Handle.url(h: Handle) -> str { "https://${h.server}/@${h.name}" }
+
+/// Reads an account from what the user typed. `.None` for anything else, such as a manifest address.
+pub fn read_handle(text: str) -> Option<Handle> {
+    // Copied handles can hold invisible direction marks. No account name needs anything beyond ASCII.
+    let s: str = ""
+    for c in text.trim().chars() { if c < 0x2000 || c > 0x206f { std.text.push_scalar(mut s, c) } }
+    s = s.trim().clone()
+    let host: str = ""
+    let slash = s.starts_with("https://") || s.contains("/@") || s.contains("/users/")
+    if slash {
+        let rest: str = if s.starts_with("https://") { s[8..].clone() } else { s.clone() }
+        let parts: Vec<str> = []
+        for p in rest.split("?")[0].split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+        // `server/@name`, `server/web/@name`, `server/deck/@name` and `server/users/name`. A post has one part more.
+        if parts.len() == 3 && parts[1] is "web" | "deck" { let _ = parts.remove(1) catch { _ => return .None } }
+        if parts.len() == 3 && parts[1] == "users" {
+            parts[2] = "@${parts[2]}"
+            let _ = parts.remove(1) catch { _ => return .None }
+        }
+        if parts.len() != 2 || !parts[1].starts_with("@") { return .None }
+        host = parts[0].clone()
+        s = parts[1].clone()
+    }
+    let bare: str = if s.starts_with("@") { s[1..].clone() } else { s.clone() }
+    let parts = bare.split("@")
+    if parts.len() > 2 || parts.len() == 1 && host.is_empty() { return .None }
+    // `server/@name@other` is a visitor's view of an account that lives on `other`.
+    if parts.len() == 2 { host = parts[1].clone() }
+    let h = Handle { name: parts[0].clone(), server: std.text.lower(host) }
+    if h.name.is_empty() || h.name.len() > 100 || h.server.is_empty() { return .None }
+    for c in h.name.chars() { if !(letter(c) || c == '_' || c == '.' || c == '-') { return .None } }
+    for c in h.server.chars() { if !(letter(c) || c == '.' || c == '-' || c == ':') { return .None } }
+    if !h.server.contains(".") && !h.server.starts_with("localhost") || !secure_url(h.url()) { return .None }
+    .Some(h)
+}
+
+priv fn letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+pub fn mastodon_lookup_url(h: Handle) -> str { with_query("https://${h.server}/api/v1/accounts/lookup", [("acct", h.name.clone())]) }
+
+/// Where a handle's domain says which server runs the account. The two can have different names.
+pub fn webfinger_url(h: Handle) -> str { with_query("https://${h.server}/.well-known/webfinger", [("resource", "acct:${h.name}@${h.server}")]) }
+
+/// The account on the server that runs it, from a WebFinger answer.
+pub fn read_webfinger(body: str) -> Option<Handle> {
+    let doc = std.json.Doc.parse(body) catch { _ => return .None }
+    let .Some(links) = doc.root().get("links") else { return .None }
+    for want in ["http://webfinger.net/rel/profile-page", "self"] {
+        for i in 0..std.num.min(links.len(), 50) { if links.at(i) is .Some(l) {
+            if str_at(l, "rel") == want { if read_handle(str_at(l, "href")) is .Some(h) { return .Some(h) } }
+        } }
+    }
+    .None
+}
+
+/// `before` is the id of the last post already read, or empty. `media` leaves out posts without pictures.
+pub fn mastodon_posts_url(h: Handle, account: str, before: str, media: bool = false) -> str {
+    let base: str = "https://${h.server}/api/v1/accounts/"
+    std.url.encode_component(mut base, account)
+    base.push("/statuses")
+    let u = with_query(base, [("limit", "40"), ("exclude_replies", "true"), ("exclude_reblogs", "true")])
+    if media { u.push("&only_media=true") }
+    if !before.is_empty() {
+        u.push("&max_id=")
+        std.url.encode_component(mut u, before)
+    }
+    u
+}
+
+pub struct MastodonAccount {
+    pub id: str
+    /// The display name, or the user name when there is none.
+    pub title: str
+}
+
+pub fn read_mastodon_account(body: str) -> MastodonAccount fails { FindError } {
+    let doc = std.json.Doc.parse(body) catch { _ => fail .Malformed }
+    let id = str_at(doc.root(), "id")
+    if id.is_empty() { fail .Malformed }
+    let title = poster(doc.root())
+    MastodonAccount { id, title }
+}
+
+pub struct PostPage {
+    pub quotes: Vec<Quote> = []
+    /// Posts on the page, usable or not.
+    pub posts: u64 = 0
+    /// Id of the last post, usable or not. Empty when the page has none.
+    pub last: str = ""
+}
+
+/// `text` up to the first of the phrases in `cut`. Capital letters do not matter.
+pub fn cut_at(text: str, cut: str) -> str {
+    let low = std.text.lower(text)
+    // Lowering a letter can change its length, and then positions no longer match.
+    let same = low.len() == text.len()
+    let end = text.len()
+    for part in cut.split(";") {
+        let mark: str = if same { std.text.lower(part.trim()) } else { part.trim().clone() }
+        if mark.is_empty() { continue }
+        let at = std.text.find(if same { low } else { text }, mark) catch { _ => continue }
+        end = std.num.min(end, at)
+    }
+    if end == text.len() { return text.clone() }
+    let left: str = text[..end].trim().clone()
+    while left.ends_with(",") || left.ends_with(";") { left = left[..left.len() - 1].trim().clone() }
+    left
+}
+
+/// Reads one page of posts. Ids are the server's own and still need the source's prefix.
+/// With `alt` the image descriptions are read, one quote for each image.
+pub fn read_mastodon_posts(body: str, h: Handle, now: u64, alt: bool = false, cut: str = "") -> PostPage fails { FindError } {
+    let doc = std.json.Doc.parse(body) catch { _ => fail .Malformed }
+    let list = doc.root()
+    if !body.trim().starts_with("[") { fail .Malformed }
+    let out = PostPage {}
+    for i in 0..list.len() {
+        if list.at(i) is .Some(x) {
+            let id = str_at(x, "id")
+            if id.is_empty() { continue }
+            out.last = id
+            out.posts += 1
+            if !stands_alone(x) { continue }
+            if alt { read_images(x, h, now, cut, mut out.quotes) } else if read_post(x, h, now, cut) is .Some(q) { out.quotes.push(q) }
+        }
+    }
+    out
+}
+
+/// A field that is there and not `null`.
+priv fn has(x: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = x.get(key) else { return false }
+    !v.is_null()
+}
+
+/// Replies, boosts and posts about another post make no sense alone. Warnings and sensitive media are left out.
+priv fn stands_alone(x: std.json.DocNode) -> bool {
+    if has(x, "reblog") || has(x, "in_reply_to_id") || has(x, "quote") { return false }
+    if !str_at(x, "spoiler_text").is_empty() || !(str_at(x, "visibility") is "" | "public" | "unlisted") { return false }
+    if x.get("sensitive") is .Some(s) { if s.as_bool() ?? false { return false } }
+    true
+}
+
+priv fn read_post(x: std.json.DocNode, h: Handle, now: u64, cut: str) -> Option<Quote> {
+    let lines = post_lines(no_emojis(str_at(x, "content"), x))
+    // Rows made only of hashtags are labels, and they are kept as tags.
+    lines.retain { l => !only_hashtags(l) }
+    if lines.is_empty() || lines[lines.len() - 1].ends_with(":") || lines[0].starts_with("@") { return .None }
+    let kept: Vec<str> = []
+    for row in cut_at(std.text.join(lines, "\n"), cut).split("\n") { if !row.trim().is_empty() { kept.push(row.trim()) } }
+    post_quote(x, h, now, str_at(x, "id"), kept)
+}
+
+/// One quote for each described image of a post.
+priv fn read_images(x: std.json.DocNode, h: Handle, now: u64, cut: str, mut out: Vec<Quote>) {
+    let .Some(all) = x.get("media_attachments") else { return }
+    for i in 0..std.num.min(all.len(), 20) { if all.at(i) is .Some(m) {
+        if !(str_at(m, "type") is "image" | "gifv") { continue }
+        let rows: Vec<str> = []
+        for row in clean_text(caption(cut_at(str_at(m, "description"), cut))).split("\n") { if !row.trim().is_empty() { rows.push(row.trim()) } }
+        if post_quote(x, h, now, "${str_at(x, "id")}-$i", rows) is .Some(q) { out.push(q) }
+    } }
+}
+
+/// The words inside a picture, when its description says that it quotes them: `A fox on a hill.
+/// Text: "Be kind."` gives `Be kind.` Every other description is returned whole.
+priv fn caption(alt: str) -> str {
+    let low = std.text.lower(alt)
+    for p in [("“", "”"), ("\"", "\"")] {
+        let open: u64 = 0
+        let named = false
+        while !named {
+            open = std.text.find_from(alt, p.0, open) catch { _ => break }
+            // Only the words just before the mark count. A quote can itself contain marks further on.
+            let lead: str = std.text.lower(alt[..open]).trim().clone()
+            for w in ["text", "caption", "captioned", "reads", "reading", "says", "saying", "quote", "words", "titled"] { if lead == w || lead.ends_with(" $w") || lead.ends_with("$w:") { named = true } }
+            if !named { open += p.0.len() }
+        }
+        if !named { continue }
+        let parts: Vec<str> = []
+        let at = open
+        while at < alt.len() {
+            let from = (std.text.find_from(alt, p.0, at) catch { _ => break }) + p.0.len()
+            let to = std.text.find_from(alt, p.1, from) catch { _ => break }
+            // A single word in quotation marks is a name.
+            if alt[from..to].trim().contains(" ") { parts.push(alt[from..to].trim()) }
+            at = to + p.1.len()
+        }
+        if !parts.is_empty() { return std.text.join(parts, "\n") }
+    }
+    // Lowering a letter can change its length, and then positions no longer match.
+    if low.len() == alt.len() {
+        for w in ["text reads:", "caption reads:", "that reads:", "reads:", "caption:", "text:", "says:", "saying:"] {
+            let at = std.text.find(low, w) catch { _ => continue }
+            let rest = alt[at + w.len()..].trim()
+            if !rest.is_empty() { return rest }
+        }
+    }
+    alt.clone()
+}
+
+priv fn post_quote(x: std.json.DocNode, h: Handle, now: u64, id: str, lines: Vec<str>) -> Option<Quote> {
+    let (text, said_by) = split_author(lines)
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    if text.len() < 12 || count > MAX_POST_CHARS { return .None }
+    let author = said_by.clone()
+    if author.is_empty() { if x.get("account") is .Some(who) { author = poster(who) } }
+    let tags: Vec<str> = []
+    if x.get("tags") is .Some(all) {
+        for i in 0..std.num.min(all.len(), 20) { if all.at(i) is .Some(t) {
+            let name = plain(str_at(t, "name"), 60)
+            if !name.is_empty() && !tags.contains(name) { tags.push(name) }
+        } }
+    }
+    .Some(Quote {
+        id: id.clone(), text, author: if author.is_empty() { h.name.clone() } else { author }, source: "$POST_SOURCE${h.text()}",
+        url: safe_url(str_at(x, "url")), language: plain(str_at(x, "language"), 20), tags, created: now, modified: now,
+    })
+}
+
+/// The account of a post from `Quote.source`, or empty when the quote is no post.
+pub fn posted_by(source: str) -> str {
+    if source.starts_with("${POST_SOURCE}@") { source[POST_SOURCE.len()..].clone() } else { "" }
+}
+
+priv fn poster(x: std.json.DocNode) -> str {
+    let shown = plain(no_emojis(str_at(x, "display_name"), x), 100)
+    if shown.is_empty() { plain(str_at(x, "username"), 100) } else { shown }
+}
+
+/// Removes the `:name:` codes of server emojis, which are pictures.
+priv fn no_emojis(s: str, x: std.json.DocNode) -> str {
+    let out = s.clone()
+    if x.get("emojis") is .Some(all) {
+        for i in 0..std.num.min(all.len(), 50) { if all.at(i) is .Some(e) {
+            let code = str_at(e, "shortcode")
+            if !code.is_empty() { out = std.text.replace(out, ":$code:", "") }
+        } }
+    }
+    out
+}
+
+/// The visible text of a post, one row per line. Links and the note about a quoted post are left out.
+priv fn post_lines(markup: str) -> Vec<str> {
+    let raw: str = ""
+    let skip: str = ""
+    let at: u64 = 0
+    while at < markup.len() {
+        let open = std.text.find_from(markup, "<", at) catch { _ => markup.len() }
+        if skip.is_empty() { raw.push(markup[at..open]) }
+        if open >= markup.len() { break }
+        let end = std.text.find_from(markup, ">", open) catch { _ => break }
+        let tag = markup[open + 1..end].clone()
+        at = end + 1
+        let name = std.text.lower(tag.split(" ")[0])
+        if !skip.is_empty() {
+            if name == "/$skip" { skip = "" }
+            continue
+        }
+        let class = attribute(tag, "class")
+        // Mentions and hashtags are links too, and their words belong to the sentence.
+        if name == "a" && !class.contains("mention") && !class.contains("hashtag") { skip = "a" }
+        if class.contains("quote-inline") { skip = name.clone() }
+        if name is "br" | "br/" | "/p" | "/li" | "/blockquote" | "/h1" | "/h2" | "/h3" | "/pre" { raw.push("\u{1}") }
+    }
+    let rows: Vec<str> = []
+    for row in tidy(raw, true).split("\n") { if !row.is_empty() { rows.push(row.clone()) } }
+    rows
+}
+
+priv fn only_hashtags(row: str) -> bool {
+    for w in row.split(" ") { if !w.starts_with("#") { return false } }
+    true
+}
+
+/// The name in a signature, without hashtags behind it.
+priv fn signature(s: str) -> str {
+    let end = std.text.find(s, " #") catch { _ => s.len() }
+    s[..end].trim().clone()
+}
+
+const DASHES: [str; 4] = ["—", "–", "―", "- "]
+
+/// Accounts that post quotations name the author in a last row, `— Seneca`, or after the closing
+/// quotation mark. The poster is the author of everything else.
+priv fn split_author(rows: Vec<str>) -> (str, str) {
+    if rows.is_empty() { return ("", "") }
+    let last = rows[rows.len() - 1].clone()
+    for d in DASHES {
+        if rows.len() > 1 && last.starts_with(d) && last.len() <= 120 {
+            let who = signature(last[d.len()..])
+            if !who.is_empty() { return (unquoted(std.text.join([rows[i].clone() for i in 0..rows.len() - 1], "\n")), who) }
+        }
+    }
+    let all = std.text.join(rows, "\n")
+    for mark in ["”", "\"", "»"] {
+        for d in DASHES {
+            let parts = all.split("$mark ${d.trim()} ")
+            if parts.len() == 2 && parts[1].len() <= 120 && !parts[1].contains("\n") {
+                let who = signature(parts[1])
+                if !who.is_empty() { return (unquoted("${parts[0]}$mark"), who) }
+            }
+        }
+    }
+    (unquoted(all), "")
+}

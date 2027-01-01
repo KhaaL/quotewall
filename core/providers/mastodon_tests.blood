@@ -1,0 +1,133 @@
+/// Mastodon accounts and posts, in the shapes of the documented API.
+namespace qw
+
+priv fn seen(text: str) -> str { if read_handle(text) is .Some(h) { h.text() } else { "none" } }
+
+test "accounts are read from handles and profile addresses" {
+    for t in ["@ann@social.example", " ann@social.example ", "https://social.example/@ann", "https://Social.example/@ann/", "https://social.example/@ann?x=1", "https://other.example/@ann@social.example", "social.example/@ann", "https://social.example/web/@ann", "https://social.example/deck/@ann", "https://social.example/users/ann", "\u{2066}@ann@social.example\u{2069}"] {
+        assert seen(t) == "@ann@social.example"
+    }
+    assert seen("https://localhost:8443/@ann") == "@ann@localhost:8443"
+    for t in ["", "@ann", "ann", "@@", "@ann@", "@ann@nodot", "@a b@x.org", "@ann@x.org/path", "@ann@user@x.org", "https://x.org/quotes.json", "https://x.org/@ann/123", "https://x.org/", "http://x.org/@ann", "file:mine.csv", "@ann@x.org#y", "@ann?@x.org"] {
+        assert seen(t) == "none"
+    }
+    let h = read_handle("@ann@x.org") ?? Handle {}
+    assert mastodon_lookup_url(h) == "https://x.org/api/v1/accounts/lookup?acct=ann"
+    assert mastodon_posts_url(h, "12", "") == "https://x.org/api/v1/accounts/12/statuses?limit=40&exclude_replies=true&exclude_reblogs=true"
+    assert mastodon_posts_url(h, "1/2", "9&a").ends_with("&max_id=9%26a") && mastodon_posts_url(h, "1/2", "").contains("/1%2F2/")
+}
+
+test "webfinger names the server that runs an account" {
+    let page = "{\"subject\":\"acct:ann@x.org\",\"links\":[{\"rel\":\"self\",\"type\":\"application/activity+json\",\"href\":\"https://social.x.org/users/ann\"},{\"rel\":\"http://webfinger.net/rel/profile-page\",\"href\":\"https://social.x.org/@ann\"}]}"
+    assert read_webfinger(page) == .Some(Handle { name: "ann", server: "social.x.org" })
+    assert read_webfinger("{\"links\":[{\"rel\":\"self\",\"href\":\"https://social.x.org/users/ann\"}]}") == .Some(Handle { name: "ann", server: "social.x.org" })
+    for bad in ["", "[]", "{}", "{\"links\":[{\"rel\":\"self\",\"href\":\"http://x.org/@a\"}]}"] { assert read_webfinger(bad).is_none() }
+    assert webfinger_url(Handle { name: "ann", server: "x.org" }) == "https://x.org/.well-known/webfinger?resource=acct%3Aann%40x.org"
+}
+
+/// One post with this content and these extra fields.
+fn post(id: str, content: str, extra: str = "") -> str {
+    "{\"id\":\"$id\",\"content\":\"$content\",\"url\":\"https://x.org/@ann/$id\",\"in_reply_to_id\":null,\"reblog\":null,\"sensitive\":false,\"spoiler_text\":\"\",\"visibility\":\"public\",\"language\":\"en\",\"tags\":[{\"name\":\"sea\"}],\"emojis\":[{\"shortcode\":\"wave\"}],\"account\":{\"username\":\"ann\",\"display_name\":\"Ann :wave: Bell\",\"emojis\":[{\"shortcode\":\"wave\"}]}$extra}"
+}
+
+priv fn read(content: str, extra: str = "") -> Quote {
+    let h = Handle { name: "ann", server: "x.org" }
+    let page = read_mastodon_posts("[${post("7", content, extra)}]", h, 5) ?? PostPage {}
+    if page.quotes.is_empty() { Quote {} } else { page.quotes[0].clone() }
+}
+
+test "a post becomes a quote with its author, address and tags" {
+    let q = read("<p>The sea &amp; I<br>never rest :wave:</p><p><a href=\\\"https://x.org/tags/sea\\\" class=\\\"mention hashtag\\\" rel=\\\"tag\\\">#<span>sea</span></a></p>")
+    assert q.text == "The sea & I\nnever rest" && q.author == "Ann Bell"
+    assert q.source == "Mastodon, @ann@x.org" && posted_by(q.source) == "@ann@x.org"
+    assert q.url == "https://x.org/@ann/7" && q.tags == ["sea"] && q.language == "en"
+    assert posted_by("Letters").is_empty()
+}
+
+test "links are dropped, mentions and hashtags inside a sentence stay" {
+    let q = read("<p>Listen to <span class=\\\"h-card\\\"><a href=\\\"https://x.org/@bo\\\" class=\\\"u-url mention\\\">@<span>bo</span></a></span> and the <a class=\\\"mention hashtag\\\">#<span>sea</span></a> today <a href=\\\"https://y.org/a\\\"><span class=\\\"invisible\\\">https://</span><span>y.org/a</span></a></p>")
+    assert q.text == "Listen to @bo and the #sea today"
+}
+
+test "quotation accounts name the author" {
+    assert read("<p>“Begin at once to live.”</p><p>— Seneca #stoic</p>").author == "Seneca"
+    assert read("<p>“Begin at once to live.”</p><p>— Seneca #stoic</p>").text == "Begin at once to live."
+    let one = read("<p>“Begin at once to live.” - Seneca</p>")
+    assert one.text == "Begin at once to live." && one.author == "Seneca"
+    // A dash inside a sentence is no signature.
+    let own = read("<p>The harbour sleeps — the tide does not</p>")
+    assert own.text == "The harbour sleeps — the tide does not" && own.author == "Ann Bell"
+}
+
+test "posts that do not stand alone are skipped" {
+    let good = "<p>The sea is never still.</p>"
+    assert !read(good).text.is_empty()
+    // A repeated key: the first one counts, so each case replaces the field.
+    let h = Handle { name: "ann", server: "x.org" }
+    for swap in [("\"reblog\":null", "\"reblog\":{\"id\":\"1\"}"), ("\"in_reply_to_id\":null", "\"in_reply_to_id\":\"4\""), ("\"sensitive\":false", "\"sensitive\":true"), ("\"spoiler_text\":\"\"", "\"spoiler_text\":\"war\""), ("\"visibility\":\"public\"", "\"visibility\":\"private\"")] {
+        let page = read_mastodon_posts("[${std.text.replace(post("7", good), swap.0, swap.1)}]", h, 5) ?? PostPage {}
+        assert page.quotes.is_empty() && page.last == "7"
+    }
+    assert read(good, ",\"quote\":{\"state\":\"accepted\"}").text.is_empty()
+    assert !read(good, ",\"quote\":null").text.is_empty()
+    assert read("<p class=\\\"quote-inline\\\">RE: <a href=\\\"https://y.org\\\">y.org</a></p><p>The sea is never still.</p>").text == "The sea is never still."
+    for bad in ["", "<p>Hm</p>", "<p>@bo that is true indeed</p>", "<p>Read all of it here: <a href=\\\"https://y.org\\\">y.org</a></p>"] { assert read(bad).text.is_empty() }
+    let long: str = ""
+    for _ in 0..1001 { long.push("é") }
+    assert read(long).text.is_empty()
+    assert !read(long[..2000].clone()).text.is_empty()
+}
+
+test "answers that are not Mastodon's are refused, and damaged ones never crash" {
+    let h = Handle { name: "ann", server: "x.org" }
+    for b in ["", "<html>", "{\"error\":\"x\"}", "null"] {
+        assert (try read_mastodon_posts(b, h, 5)).is_err() && (try read_mastodon_account(b)).is_err()
+    }
+    let empty = read_mastodon_posts("[]", h, 5) ?? PostPage { last: "x" }
+    assert empty.last.is_empty() && empty.quotes.is_empty()
+    let whole = "[${post("7", "<p>“The sea is never still.”</p><p>— <a class=\\\"mention\\\">Bo</a></p>")}]"
+    for n in 0..whole.len() {
+        let cut = whole[..whole.floor_char_boundary(n)].clone()
+        assert (try read_mastodon_posts(cut, h, 5)).is_err()
+        // The same cut inside the markup itself.
+        let _ = read(std.text.replace(std.text.replace(cut, "\\", ""), "\"", "'"))
+    }
+}
+
+priv fn pictures(alts: Vec<str>, kind: str = "image") -> Vec<str> {
+    let media: Vec<str> = []
+    for a in alts { media.push("{\"type\":\"$kind\",\"description\":$a}") }
+    let h = Handle { name: "ann", server: "x.org" }
+    let page = read_mastodon_posts("[${post("7", "<p>#sea</p>", ",\"media_attachments\":[${std.text.join(media, ",")}]")}]", h, 5, true) ?? PostPage {}
+    [q.text.clone() for q in page.quotes]
+}
+
+test "image descriptions become quotes, one for each picture" {
+    assert pictures(["\"The sea is never still.\"", "null", "\"Every harbour\\nkeeps a list.\""]) == ["The sea is never still.", "Every harbour\nkeeps a list."]
+    // Words that a description quotes are taken out of it.
+    assert pictures(["\"A captain on a hill. The text reads: \\\"Be kind to yourself.\\\"\""]) == ["Be kind to yourself."]
+    assert pictures(["\"A picture of “Ann” with the words “Begin again” and “Go slowly now”\""]) == ["Begin again\nGo slowly now"]
+    assert pictures(["\"A captain runs. Caption: Begin again tomorrow.\""]) == ["Begin again tomorrow."]
+    // Quotation marks inside a sentence are part of it.
+    assert pictures(["\"Remember that \\\"not today\\\" is an answer.\""]) == ["Remember that \"not today\" is an answer."]
+    let swim = "Take the long way home. Says Captain who hears you say “but it rains” and “the bus is right there”"
+    assert pictures(["\"$swim\""]) == [swim]
+    assert pictures(["\"Image\"", "\"\""]).is_empty() && pictures(["\"The sea is never still.\""], "video").is_empty()
+    let h = Handle { name: "ann", server: "x.org" }
+    let page = read_mastodon_posts("[${post("7", "", ",\"media_attachments\":[{\"type\":\"image\",\"description\":\"The sea is never still.\"}]")}]", h, 5, true) ?? PostPage {}
+    assert page.quotes[0].id == "7-0" && page.quotes[0].author == "Ann Bell" && page.quotes[0].url == "https://x.org/@ann/7"
+    assert mastodon_posts_url(h, "1", "2", true).ends_with("&only_media=true&max_id=2")
+}
+
+test "a quote ends where a chosen phrase begins" {
+    let cut = "Says Captain; Says Capitan; Sara Captain"
+    assert cut_at("Joy needs no defense. Says Captain at the harbour.", cut) == "Joy needs no defense."
+    assert cut_at("The ships were late, so...says Captain waiting. Me too.", cut) == "The ships were late, so..."
+    assert cut_at("Spring comes back every year, says Captain counting\nthem all.", cut) == "Spring comes back every year"
+    assert cut_at("Look up at night. Says Capitan with a map.", cut) == "Look up at night."
+    assert cut_at("Says Captain who is tired.", cut).is_empty()
+    assert cut_at("Captain stays.", cut) == "Captain stays." && cut_at("Whole text.", " ; ") == "Whole text."
+    let h = Handle { name: "ann", server: "x.org" }
+    let page = read_mastodon_posts("[${post("7", "<p>The sea is never still. Says Ann of it.</p>")},${post("8", "<p>Says Ann who is tired of it.</p>")}]", h, 5, false, "says ann") ?? PostPage {}
+    assert [q.text.clone() for q in page.quotes] == ["The sea is never still."]
+}

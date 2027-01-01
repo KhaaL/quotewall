@@ -1,0 +1,38 @@
+# Runs every check and builds the app with a key that is thrown away afterwards.
+# The real signing key is out of reach here, so this APK cannot update an installed app and is not kept.
+name: Checks
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test qw
+      - run: blood test qw.native
+
+      - name: Build the APK with a throwaway key
+        run: |
+          echo "NDK: $ANDROID_NDK_HOME"
+          export QUOTEWALL_KEYSTORE="$RUNNER_TEMP/trial.p12"
+          export QUOTEWALL_KEY_PASSWORD="$(openssl rand -hex 16)"
+          keytool -genkeypair -storetype PKCS12 -keystore "$QUOTEWALL_KEYSTORE" -storepass:env QUOTEWALL_KEY_PASSWORD -alias trial -keyalg RSA -keysize 3072 -validity 2 -dname "CN=QuoteWall trial build"
+          node tools/native.mjs
+
+      - run: node tests/native/run.mjs
+
+      - name: Test the F-Droid publisher
+        run: |
+          printf 'FROM debian:trixie-slim\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates git fdroidserver apksigner >/dev/null\n' | docker build -q -t fdroid-tools -
+          python3 tools/fdroid/test.py fdroid-tools .build/quotewall-*.apk

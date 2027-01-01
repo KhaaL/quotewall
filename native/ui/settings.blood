@@ -1,0 +1,177 @@
+/// Settings and the remaining dialogs.
+namespace qw.native
+
+fn Native.settings_page(m: Native, mut v: ui.View<Msg>) {
+    let a = m.app
+    let s = a.settings
+    let w = m.body_w()
+    m.heading(mut v, "head", "Settings", 26.0)
+    m.select(mut v, "theme", "theme", "", "Theme", s.theme, [choice("system", "Same as this device"), choice("light", "Light"), choice("dark", "Dark")])
+
+    m.heading(mut v, "walls", "Image sources")
+    for r in a.data.repos { if r.kind == .Wallpapers { m.source(mut v, r) } }
+    m.buttons(mut v, "add-walls", w, [item("Add an image list", .Plain, act("repo_new", "wallpapers"))])
+
+    m.heading(mut v, "lines", "Quote sources")
+    m.switch(mut v, "wikiquote", "Wikiquote", s.wikiquote_enabled, act("set", "wikiquote", "${!s.wikiquote_enabled}"))
+    for r in a.data.repos { if r.kind == .Quotes { m.source(mut v, r) } }
+    m.buttons(mut v, "add-quotes", w, [item("Add a quote source", .Plain, act("repo_new", "quotes"))])
+
+    let (n, bytes) = a.data.library.usage()
+    let failed: u64 = 0
+    for f in a.data.library.items { if f.copy == .Failed { failed += 1 } }
+    m.heading(mut v, "offline", "Stored images")
+    m.body(mut v, "count", "${qw.plural(n, "image", "images")} stored in the app, ${qw.megabytes(bytes.to_f64())}.")
+    m.note(mut v, "warning", "Removing the app deletes your quotes, favorites, saved wallpapers and downloads. The files in Pictures/QuoteWall stay.")
+    let store: Vec<Item> = []
+    if failed > 0 { store.push(item("Retry ${qw.plural(failed, "failed download", "failed downloads")}", .Plain, act("retry_failed"))) }
+    store.push(item("Clear cache", .Plain, act("clear_cache")))
+    if n > 0 { store.push(item("Remove all offline copies", .Plain, act("drop_all"))) }
+    m.buttons(mut v, "store", w, store)
+
+    m.heading(mut v, "defaults", "Defaults")
+    m.select(mut v, "collection", "set", "collection", "Collection for new quotes", s.collection, m.collections())
+    m.select(mut v, "limit", "set", "max_megapixels", "Largest export", "${s.max_megapixels}", [choice("$x", "$x megapixels") for x in [12u32, 24, 40, 60]])
+    m.note(mut v, "limit-note", "Large exports can fail on phones with little memory.")
+
+    m.heading(mut v, "backup", "Backup")
+    m.body(mut v, "backup-text", "Image files are not included in a backup.")
+    m.buttons(mut v, "backup-tools", w, [item("Save a backup", .Primary, act("backup")), item("Restore a backup", .Plain, act("restore_pick"))])
+    if !a.data.book.quotes.is_empty() {
+        m.buttons(mut v, "export-quotes", w, [item("Export my quotes as JSON", .Plain, act("export_quotes", "", "json")), item("Export my quotes as CSV", .Plain, act("export_quotes", "", "csv"))])
+    }
+
+    m.heading(mut v, "about", "About")
+    m.body(mut v, "about-text", "QuoteWall $VERSION. License: GPL-3.0-or-later.")
+    m.button(mut v, "licenses", "Open-source licenses", .Plain, .Hug, act("licenses"))
+}
+
+pub const VERSION: str = "0.20.0"
+
+priv fn Native.source(m: Native, mut v: ui.View<Msg>, r: qw.Repo) {
+    let n = r.wallpapers.len() + r.quotes.len()
+    let kind = if r.kind == .Wallpapers { qw.plural(n, "image", "images") } else { qw.plural(n, "quote", "quotes") }
+    v.col("source.${r.id}", ui.Box { gap: 6.0 }) { mut v =>
+        m.rule(mut v)
+        m.switch(mut v, "on", if r.name.is_empty() { r.url.clone() } else { r.name.clone() }, r.enabled, act("repo_toggle", r.id))
+        if r.handle().is_some() { m.switch(mut v, "alt", "Use image alt text instead of the post", r.alt_text, act("repo_alt", r.id)) }
+        if r.handle().is_some() && !r.cut.is_empty() { m.note(mut v, "cut", "Quotes end at: ${r.cut}") }
+        m.note(mut v, "url", "${if m.app.reading(r.id) { "Loading" } else { kind }}${if r.is_included() { "" } else { " · ${r.origin()}" }}")
+        m.alert(mut v, "error", r.error)
+        let items: Vec<Item> = []
+        if !r.is_included() { items.push(item(if r.is_file() { "Choose the file again" } else if r.is_folder() { "Read again" } else { "Refresh" }, .Plain, act("repo_refresh", r.id))) }
+        if r.handle().is_some() { items.push(item("Shorten quotes", .Plain, act("repo_cut", r.id))) }
+        if !r.is_included() { items.push(item("Remove", .Plain, act("repo_remove", r.id))) }
+        if !items.is_empty() { m.buttons(mut v, "tools", m.body_w(), items) }
+    }
+}
+
+/// The format of quote collections, with files to start from.
+priv fn Native.schema_sheet(m: Native, mut v: ui.View<Msg>, key: str) {
+    m.sheet(mut v, key, "Quote file format", act("close")) { mut v =>
+        m.body(mut v, "text", "A web address must lead to a JSON file. A file on this phone can also be CSV, or text with one quote per line.")
+        m.buttons(mut v, "tools", m.body_w(), [
+            item("Copy the example", .Primary, act("copy", "", qw.QUOTES_SAMPLE)), item("Save example JSON", .Plain, act("schema_save", "json")),
+            item("Save example CSV", .Plain, act("schema_save", "csv")), item("Save JSON Schema", .Plain, act("schema_save", "schema")),
+        ])
+        m.heading(mut v, "example", "Example", 16.0)
+        let st = v.style(ui.Style { bg: .Some(rgb(m.look.sunk)), radius: RADIUS, pad: ui.Insets.all(12.0) })
+        v.col("code", ui.Box { style: st }) { mut v =>
+            // Leading blanks as no-break spaces, so the indentation shows.
+            m.para(mut v, "json", qw.QUOTES_SAMPLE.trim().replace("  ", "\u{a0}\u{a0}"), 13.0, m.look.ink, ui.FACE_REGULAR)
+        }
+        m.heading(mut v, "fields", "Fields", 16.0)
+        for f in qw.QUOTE_FIELDS {
+            v.col("field.${f.0}", ui.Box { gap: 0.0 }) { mut v =>
+                m.para(mut v, "name", if f.1 { "${f.0} (required)" } else { f.0.clone() }, 15.0, m.look.ink, ui.FACE_SEMIBOLD)
+                m.note(mut v, "about", f.2)
+            }
+        }
+    }
+}
+
+fn Native.dialog(m: Native, mut v: ui.View<Msg>, key: str) {
+    let a = m.app
+    let shut = act("close")
+    match a.dialog {
+        .None => {},
+        .Details { id, .. } => m.details_sheet(mut v, key, id),
+        .EditQuote { quote, error, use } => m.edit_quote_sheet(mut v, key, quote.id, error, use),
+        .NameCollection { id, error, .. } => m.name_sheet(mut v, key, if id.is_empty() { "New collection" } else { "Rename collection" }, "coll_save", id, error),
+        .DropCollection { id } => m.drop_collection_sheet(mut v, key, id),
+        .Import { name, plan } => m.import_sheet(mut v, key, name, plan),
+        .Restore { backup: b } => {
+            m.sheet(mut v, key, "Restore backup", move shut) { mut v =>
+                m.body(mut v, "text", "Saved ${b.created}. It contains:")
+                m.counts(mut v, [("Quotes", b.book.quotes.len()), ("Collections", b.book.collections.len()), ("Favorites", b.library.items.len()), ("Sources", b.repos.len()), ("Saved wallpapers", b.saved.len())])
+                m.button(mut v, "merge", "Add what is missing", .Primary, .Fill, act("restore", "", "merge"))
+                m.button(mut v, "replace", "Replace everything", .Danger, .Fill, act("restore", "", "replace"))
+                m.button(mut v, "cancel", "Cancel", .Plain, .Fill, act("close"))
+                m.note(mut v, "note", "Replacing deletes your current quotes, favorites, sources and saved wallpapers. It also deletes offline copies and images you added from this device.")
+            }
+        },
+        .AddRepo { kind, error, .. } => {
+            let quotes = kind == .Quotes
+            m.sheet(mut v, key, if quotes { "Add a quote source" } else { "Add an image list" }, move shut) { mut v =>
+                m.alert(mut v, "error", error)
+                m.field(mut v, "url", if quotes { "Mastodon account or web address" } else { "Web address of the image list (JSON)" })
+                m.field(mut v, "name", "Name (optional)")
+                m.note(mut v, "note", if quotes { "A Mastodon account gives its latest 200 public posts. A web address must lead to a JSON file." } else { "The address must start with https://." })
+                if quotes {
+                    let alt = m.value("alt") == "true"
+                    m.switch(mut v, "alt", "Mastodon: use image alt text instead of the post", alt, .Put { key: "alt", value: "${!alt}" })
+                }
+                m.finish(mut v, "Add source", submit("repo_add", if quotes { "quotes" } else { "wallpapers" }))
+                if quotes {
+                    m.heading(mut v, "local", "From this phone", 16.0)
+                    m.note(mut v, "local-note", "JSON, CSV or text. Choose the file again after you change it.")
+                    m.buttons(mut v, "local-tools", m.body_w(), [item("Choose a file", .Plain, act("repo_file")), item("Quote file format", .Plain, act("schema"))])
+                }
+            }
+        },
+        .Schema {} => m.schema_sheet(mut v, key),
+        .AddImages { error, .. } => m.add_images_sheet(mut v, key, error),
+        .PickWallpaper {} => m.pick_wallpaper_sheet(mut v, key),
+        .PickQuote { text } => m.pick_quote_sheet(mut v, key, text),
+        .CutQuotes { id, error, .. } => m.sheet(mut v, key, "Shorten quotes", act("close")) { mut v =>
+            m.alert(mut v, "error", error)
+            m.field(mut v, "cut", "Phrases that end a quote")
+            m.note(mut v, "note", qw.CUT_NOTE)
+            m.finish(mut v, "Save", submit("repo_cut_save", id))
+        },
+        .Confirm { title, body, verb, .. } => {
+            m.sheet(mut v, key, title, move shut) { mut v =>
+                m.body(mut v, "text", body)
+                v.row("finish", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                    m.button(mut v, "cancel", "Cancel", .Plain, .Fill, act("close"))
+                    m.button(mut v, "go", verb, .Danger, .Fill, act("confirm"))
+                }
+            }
+        },
+        .Licenses {} => {
+            m.sheet(mut v, key, "Open-source licenses", move shut) { mut v =>
+                m.body(mut v, "app", "QuoteWall: GPL-3.0-or-later")
+                m.body(mut v, "blood", "Blood standard library, ui, image, csv and html packages: MIT")
+                m.body(mut v, "fonts", "Lora, Playfair Display, Cormorant Garamond, Cinzel, Inter, Montserrat, Josefin Sans, Oswald, Caveat, Dancing Script, Grenze Gotisch: SIL Open Font License 1.1. Roboto Slab, Special Elite: Apache License 2.0")
+                m.note(mut v, "art", "Images belong to their creators and keep their own licenses.")
+                m.button(mut v, "all", "Save the full license texts", .Plain, .Hug, act("licenses_text"))
+            }
+        },
+        .Exported { bytes, name, credit } => {
+            m.sheet(mut v, key, "Your wallpaper is ready", move shut) { mut v =>
+                m.body(mut v, "file", "$name, ${qw.megabytes(bytes.to_f64())}. The image is in Pictures/QuoteWall.")
+                if credit { m.note(mut v, "credit", "The credit file is in Download/QuoteWall. Send it along when you share the wallpaper.") }
+                m.button(mut v, "done", "Done", .Primary, .Fill, act("close"))
+            }
+        },
+        .SetWallpaper {} => {
+            m.sheet(mut v, key, "Set as wallpaper", move shut) { mut v =>
+                let st = a.editor.comp.style
+                if a.host.screen_w > 0 && (st.width != a.host.screen_w || st.height != a.host.screen_h) {
+                    m.note(mut v, "crop", "The image is ${st.width} × ${st.height} pixels and this screen is ${a.host.screen_w} × ${a.host.screen_h}. The system crops or scales it.")
+                }
+                for t in a.host.targets { m.button(mut v, t, match t { "home" => "Home screen", "lock" => "Lock screen", _ => "Both screens" }, .Plain, .Fill, act("export", "", t)) }
+            }
+        },
+    }
+}

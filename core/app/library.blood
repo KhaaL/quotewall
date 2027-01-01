@@ -1,0 +1,130 @@
+/// Favorites and their optional offline copies.
+namespace qw
+
+pub const MAX_IMAGE_BYTES: u32 = 40_000_000
+const PARALLEL: u64 = 2
+/// Offline copies are kept at most this wide.
+pub const OFFLINE_WIDTH: u32 = 3840
+
+pub fn App.toggle_wallpaper(mut a: App, id: str) needs { Clock } {
+    if a.data.library.has(id) {
+        a.forget_wallpaper(id)
+        a.say("Removed from favorites")
+        return
+    }
+    let .Some(w) = a.wallpaper(id) else { return }
+    let _ = a.data.library.add(w, Clock.now_ms())
+    // An image in a folder is copied, so the favorite outlives the folder.
+    if w.on_phone() { a.queue(id) }
+    a.say("Added to favorites")
+    a.save("library")
+    a.list_images()
+}
+
+pub fn App.forget_wallpaper(mut a: App, id: str) {
+    if a.data.library.remove(id) {
+        a.cmds.push(.DropImages { ids: [id.clone()] })
+        a.save("library")
+        a.pump()
+        a.list_images()
+    }
+}
+
+/// Marks a favorite for download.
+pub fn App.queue(mut a: App, id: str) {
+    let .Some(i) = a.data.library.find(id) else { return }
+    if a.data.library.items[i].copy is .Offline | .Downloading || !a.data.library.items[i].wallpaper.terms().usable() || a.data.library.items[i].wallpaper.built_in() { return }
+    let _ = a.data.library.set_copy(id, .Pending, 0, "")
+    a.pump()
+    a.save("library")
+}
+
+/// Starts queued downloads, two at a time.
+pub fn App.pump(mut a: App) {
+    let busy: u64 = 0
+    for f in a.data.library.items { if f.copy == .Downloading { busy += 1 } }
+    for i in 0..a.data.library.items.len() {
+        if busy >= PARALLEL { return }
+        if a.data.library.items[i].copy == .Pending && (a.host.online || a.data.library.items[i].wallpaper.on_phone()) {
+            a.data.library.items[i].copy = .Downloading
+            let w = a.data.library.items[i].wallpaper.clone()
+            a.cmds.push(.Download { id: w.id.clone(), url: w.source_for(OFFLINE_WIDTH), max_bytes: MAX_IMAGE_BYTES })
+            busy += 1
+        }
+    }
+}
+
+/// `w`, `h` and `mime` describe the file. A web address tells them only now.
+pub fn App.downloaded(mut a: App, id: str, bytes: u64, w: u32, h: u32, mime: str) {
+    if a.data.library.find(id) is .Some(i) {
+        if a.data.library.items[i].wallpaper.width == 0 && w > 0 && h > 0 {
+            a.data.library.items[i].wallpaper.width = w
+            a.data.library.items[i].wallpaper.height = h
+            a.data.library.items[i].wallpaper.mime = mime.clone()
+            a.list_images()
+        }
+    }
+    if !a.data.library.set_copy(id, .Offline, bytes, "") {
+        // The favorite was removed while its image was on the way.
+        a.cmds.push(.DropImages { ids: [id.clone()] })
+    }
+    a.save("library")
+    a.pump()
+}
+
+pub fn App.download_failed(mut a: App, id: str, reason: str, status: u32) {
+    let gone = reason == "status" && (status == 404 || status == 410)
+    let web = a.data.library.find(id) is .Some(i) && a.data.library.items[i].wallpaper.provider == "web"
+    let text = match reason {
+        "missing" => "The image is no longer in its folder.",
+        "unsupported" | "malformed" if web => "This address does not lead to a JPEG, PNG or WebP image.",
+        "quota" => "This device has no storage left for the image.",
+        "unsupported" => "This image format is not supported.",
+        "malformed" => "The image file is damaged.",
+        "too_large" => "The image is larger than this app accepts.",
+        _ => http_message(reason, status),
+    }
+    let _ = a.data.library.set_copy(id, if gone { .Unavailable } else { .Failed }, 0, text)
+    a.save("library")
+    a.pump()
+}
+
+/// Deletes the stored image and keeps the favorite.
+pub fn App.drop_copy(mut a: App, id: str) {
+    let .Some(i) = a.data.library.find(id) else { return }
+    if a.data.library.items[i].wallpaper.on_phone() { return }
+    let _ = a.data.library.set_copy(id, .Remote, 0, "")
+    a.cmds.push(.DropImages { ids: [id.clone()] })
+    a.save("library")
+}
+
+/// Deletes every downloaded copy. Images from this phone have no other source and stay.
+pub fn App.drop_all_copies(mut a: App) {
+    let ids: Vec<str> = []
+    for f in mut a.data.library.items {
+        if !f.wallpaper.on_phone() && f.copy != .Remote {
+            ids.push(f.wallpaper.id.clone())
+            f.copy = .Remote
+            f.bytes = 0
+            f.error = ""
+        }
+    }
+    a.cmds.push(.DropImages { ids })
+    a.save("library")
+}
+
+/// Adds an image file the user picked. The host stored its bytes under `id`.
+pub fn App.add_local(mut a: App, e: Event) needs { Clock } {
+    let w = e.pixels("w")
+    let h = e.pixels("h")
+    if w == 0 || h == 0 { return }
+    let now = Clock.now_ms()
+    let _ = a.data.library.add(Wallpaper {
+        id: e.id.clone(), provider: "local", pid: e.id.clone(), title: file_title(e.field("name")),
+        width: w, height: h, mime: e.field("mime"), license: "own", retrieved: now,
+    }, now)
+    let _ = a.data.library.set_copy(e.id, .Offline, bound(e.n, 0.0, 1.0e12).to_u64(), "")
+    a.save("library")
+    a.show_all_images()
+    a.say("Image added")
+}

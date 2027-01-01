@@ -1,0 +1,83 @@
+/// Drawing calls for Java's worker threads. A studio belongs to the thread that opened it.
+namespace qw.android
+
+@export("qw_studio_open")
+pub fn studio_open() -> u64 { std.hot.box_new<qw.Studio>(qw.Studio {}) }
+
+@export("qw_studio_close")
+pub fn studio_close(h: u64) -> bool { std.hot.try_box_take<qw.Studio>(h) is .Some(_) }
+
+@export("qw_studio_load")
+pub fn studio_load(h: u64, bytes: [u8], max_side: u32) -> i32 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return qw.DRAW_BAD_SPEC }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    s.load(bytes, max_side)
+}
+
+@export("qw_studio_paint")
+pub fn studio_paint(h: u64, spec: [u8], w: u32, high: u32) -> i32 needs { Canvas } {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return qw.DRAW_BAD_SPEC }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    provide { HostGlyphs } { s.paint(spec, w, high) }
+}
+
+/// Moves the last render's RGBA bytes to `out`. Returns their count.
+@export("qw_studio_pixels")
+pub fn studio_pixels(h: u64) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    s.out = []
+    if s.image is .Some(img) { s.out = img.pixels.clone() }
+    s.image = .None
+    s.out.len()
+}
+
+@export("qw_studio_report")
+pub fn studio_report(h: u64) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    s.out = std.bytes.of_str(s.report)
+    s.out.len()
+}
+
+@export("qw_studio_encode")
+pub fn studio_encode(h: u64, format: u32, quality: u32) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    s.encode(format, quality)
+}
+
+@export("qw_studio_thumb")
+pub fn studio_thumb(h: u64, bytes: [u8], side: u32) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    s.thumb(bytes, side)
+}
+
+/// Returns the width in the upper and the height in the lower 32 bits, 0 on failure.
+@export("qw_studio_tile")
+pub fn studio_tile(h: u64, bytes: [u8], w: u32, high: u32, fill: bool) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    let (tw, th) = s.tile(bytes, w, high, fill)
+    tw.to_u64() * 4_294_967_296 + th.to_u64()
+}
+
+/// Checks an image header. The answer in `out` is a JSON `qw.Probe`.
+@export("qw_studio_probe")
+pub fn studio_probe(h: u64, bytes: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    s.out = std.bytes.of_str(std.json.encode(qw.probe(bytes)))
+    s.out.len()
+}
+
+/// Copies `out` and releases it.
+@export("qw_studio_read")
+pub fn studio_read(h: u64, mut to: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<qw.Studio>(h) else { return 0 }
+    defer { std.hot.box_put<qw.Studio>(h, move s) }
+    let n = std.slice.copy_bytes(mut to, s.out)
+    s.out = []
+    n
+}

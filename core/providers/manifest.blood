@@ -1,0 +1,170 @@
+/// Remote JSON manifests: user-hosted wallpaper and quote collections.
+namespace qw
+
+pub const MANIFEST_SCHEMA: u64 = 1
+pub const MAX_MANIFEST_ITEMS: u64 = 5000
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError { Malformed, Version, Empty }
+
+pub fn ManifestError.message(e: ManifestError) -> str {
+    match e {
+        .Malformed => "The manifest is not valid. Compare it with the file format shown in Settings.",
+        .Version => "The manifest uses a schema version this app does not support.",
+        .Empty => "The manifest has no usable entries.",
+    }
+}
+
+@derive(std.Json)
+struct WireWallpaper {
+    id: str = ""
+    title: str = ""
+    description: str = ""
+    url: str = ""
+    thumbnail: str = ""
+    preview: str = ""
+    width: u32 = 0
+    height: u32 = 0
+    mime: str = ""
+    author: str = ""
+    authorUrl: str = ""
+    source: str = ""
+    license: str = ""
+    licenseUrl: str = ""
+    attribution: str = ""
+    tags: Vec<str> = []
+    categories: Vec<str> = []
+}
+
+@derive(std.Json)
+struct WireQuote {
+    id: str = ""
+    text: str = ""
+    author: str = ""
+    source: str = ""
+    url: str = ""
+    language: str = ""
+    tags: Vec<str> = []
+}
+
+priv fn open(body: str, key: str, mut name: str) -> std.json.Cursor from { body } fails { ManifestError } {
+    let c = std.json.Cursor.new(body)
+    let v = c.u64_or("schemaVersion", 0) catch { _ => fail .Malformed }
+    if v == 0 { fail .Malformed }
+    if v > MANIFEST_SCHEMA { fail .Version }
+    name = plain(c.str_or("name", "") catch { _ => fail .Malformed }, 120)
+    c.field(key) catch { _ => fail .Malformed }
+}
+
+/// Resolves `rel` against the manifest URL. Unsafe results become empty.
+pub fn resolve_url(base: str, rel: str) -> str {
+    if rel.trim().is_empty() { return "" }
+    let u = std.url.resolve(base, rel.trim()) catch { _ => return "" }
+    safe_url(u.text)
+}
+
+/// Reads a wallpaper manifest into `repo`. On failure `repo` keeps its previous items.
+pub fn read_wallpapers(mut repo: Repo, body: str, now: u64) fails { ManifestError } {
+    let name: str = ""
+    let list = open(body, "wallpapers", mut name)?
+    let out: Vec<Wallpaper> = []
+    let ids: Set<str> = []
+    loop {
+        let item = list.next_elem() catch { _ => fail .Malformed }
+        let .Some(c) = item else { break }
+        if out.len() >= MAX_MANIFEST_ITEMS { break }
+        let w = c.decode<WireWallpaper>() ?? WireWallpaper {}
+        let url = resolve_url(repo.url, w.url)
+        if w.id.is_empty() || url.is_empty() || w.width == 0 || w.height == 0 { continue }
+        if !ids.insert(w.id.clone()) { continue }
+        let thumb = resolve_url(repo.url, w.thumbnail)
+        let preview = resolve_url(repo.url, w.preview)
+        out.push(Wallpaper {
+            id: "repo-${repo.id}:${w.id}", provider: "repo:${repo.id}", pid: w.id.clone(),
+            title: plain(w.title, 200), description: plain(w.description, 1000),
+            thumb: if thumb.is_empty() { url.clone() } else { thumb },
+            preview: if preview.is_empty() { url.clone() } else { preview },
+            original: url.clone(), width: w.width, height: w.height, mime: w.mime.clone(),
+            author: plain(w.author, 200), author_url: safe_url(w.authorUrl), source_url: safe_url(w.source),
+            license: plain(w.license, 80), license_url: safe_url(w.licenseUrl), attribution: plain(w.attribution, 500),
+            tags: w.tags.clone(), categories: w.categories.clone(), retrieved: now,
+        })
+    }
+    if out.is_empty() { fail .Empty }
+    repo.wallpapers = move out
+    done(mut repo, name, now)
+}
+
+pub fn read_remote_quotes(mut repo: Repo, body: str, now: u64) fails { ManifestError } {
+    let name: str = ""
+    let list = open(body, "quotes", mut name)?
+    let out: Vec<Quote> = []
+    let ids: Set<str> = []
+    let seen: u64 = 0
+    loop {
+        let item = list.next_elem() catch { _ => fail .Malformed }
+        let .Some(c) = item else { break }
+        if out.len() >= MAX_MANIFEST_ITEMS { break }
+        let q = c.decode<WireQuote>() ?? WireQuote {}
+        let n = seen
+        seen += 1
+        if q.id.is_empty() { q.id = "item-$n" }
+        if (try check_text(q.text)).is_err() { continue }
+        if !ids.insert(q.id.clone()) { continue }
+        out.push(Quote {
+            id: "repo-${repo.id}:${q.id}", text: clean_text(q.text), author: q.author.trim(), source: q.source.trim(), url: safe_url(q.url),
+            language: q.language.clone(), tags: q.tags.clone(), created: now, modified: now,
+        })
+    }
+    if out.is_empty() { fail .Empty }
+    repo.quotes = move out
+    done(mut repo, name, now)
+}
+
+/// Reads a quote file from the phone into `repo`: JSON, CSV or text, by its name. On failure
+/// `repo` keeps its previous items.
+pub fn read_quote_file(mut repo: Repo, file: str, body: str, now: u64) fails { ImportError } {
+    let out: Vec<Quote> = []
+    for r in read_quotes(file, body)? {
+        if out.len() >= MAX_MANIFEST_ITEMS { break }
+        if (try check_text(r.text)).is_err() { continue }
+        out.push(Quote {
+            id: "repo-${repo.id}:item-${out.len()}", text: clean_text(r.text), author: r.author.trim(), source: r.source.trim(),
+            url: safe_url(r.url), language: r.language.clone(), tags: r.tags.clone(), created: now, modified: now,
+        })
+    }
+    if out.is_empty() { fail .Empty }
+    repo.quotes = move out
+    repo.url = "file:$file"
+    done(mut repo, file, now)
+}
+
+priv fn done(mut repo: Repo, name: str, now: u64) {
+    if repo.name.is_empty() {
+        repo.name = if name.is_empty() { "Untitled source" } else { name.clone() }
+    }
+    repo.refreshed = now
+    repo.error = ""
+}
+
+/// Provider text as plain text: tags removed, entities decoded, blanks collapsed, and cut
+/// at `max` bytes. Every view escapes it again on output.
+pub fn plain(s: str, max: u64) -> str {
+    let raw: str = ""
+    let in_tag = false
+    for c in s.chars() {
+        if c == '<' {
+            in_tag = true
+            raw.push(" ")
+        } else if c == '>' && in_tag {
+            in_tag = false
+        } else if !in_tag {
+            std.text.push_scalar(mut raw, if c < 32 { 32 } else { c })
+        }
+    }
+    let words: Vec<str> = []
+    for w in html.decode_entities(raw).split(" ") { if !w.trim().is_empty() { words.push(w.trim()) } }
+    let t = std.text.join(words, " ")
+    if t.len() <= max { return t }
+    "${t[..t.floor_char_boundary(max)]}…"
+}

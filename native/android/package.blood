@@ -1,0 +1,28 @@
+/// The Android app: Blood's entry points for `BloodView`, a C bridge to Java and Blood's own
+/// Android host files, copied unchanged into `android/`, `mac/` and the `ui_*.h` files.
+Package {
+    name: "qw.android"
+    version: "0.20.0"
+    src: "."
+    entry: "qw.android.main"
+    deps: [
+        Dep { name: "qw" }, Dep { name: "qw.native" },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood },
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "JNI_OnLoad", "blood_android_open", "blood_android_close", "blood_android_event", "blood_android_snapshot", "blood_android_editor",
+            "blood_android_reader", "blood_android_register_view", "qw_register", "qw_now", "qw_seed", "qw_run", "qw_text_width", "qw_text_begin",
+            "qw_text_line", "qw_text_take", "qw_studio_open", "qw_studio_close", "qw_studio_load", "qw_studio_paint", "qw_studio_pixels",
+            "qw_studio_report", "qw_studio_encode", "qw_studio_thumb", "qw_studio_tile", "qw_studio_probe", "qw_studio_read",
+        ]
+        common: Link {
+            c_sources: ["bridge.c", "android/host/native_activity.c", "android/host/vulkan_android.c", "android/host/vulkan_text_android.c", "android/host/text_android.c", "android/host/text_atlas_android.c"]
+            include_dirs: ["android"]
+            c_flags: ["-std=c23", "-DBLOOD_ANDROID_VIEW"]
+            libs: ["android", "log", "m", "dl"]
+        }
+    }
+}

@@ -1,0 +1,143 @@
+namespace qw
+
+priv fn rows(name: str, body: str) -> Vec<QuoteRow> { read_quotes(name, body) ?? [] }
+
+test "JSON: own format, bare array and Quotes Status Creator format" {
+    let own = rows("q.json", "{\"schemaVersion\":1,\"quotes\":[{\"text\":\"A\",\"author\":\"B\",\"tags\":[\"x\"]}]}")
+    assert own.len() == 1
+    assert own[0].text == "A"
+    assert own[0].tags == ["x"]
+    let qsc = rows("backup.JSON", "\u{feff}[{\"quote\":\"A\",\"name\":\"B\"},{\"quote\":\"C\"}]")
+    assert qsc.len() == 2
+    assert qsc[0].author == "B"
+    assert qsc[1].text == "C"
+}
+
+test "JSON: one bad row does not lose the others" {
+    let got = rows("q.json", "[{\"quote\":\"A\"},{\"quote\":5},{\"quote\":\"C\"}]")
+    let plan = plan_import(Book {}, got)
+    assert plan.found == 3
+    assert plan.invalid == 1
+    assert plan.rows.len() == 2
+}
+
+test "malformed and newer files fail" {
+    for bad in ["", "nonsense", "{\"quotes\":", "[{\"quote\":\"A\"", "{\"quotes\":5}"] {
+        assert (try read_quotes("q.json", bad)).is_err()
+    }
+    assert (try read_quotes("q.json", "{\"schemaVersion\":2,\"quotes\":[]}")).is_err()
+    assert (try read_quotes("q.csv", "name,words\na,b")).is_err()
+    assert (try read_quotes("q.csv", "")).is_err()
+}
+
+test "CSV: quoting, line breaks, column order and blank lines" {
+    let got = rows("q.csv", "author,quote,tags\r\n\"Doe, J\",\"Line 1\nLine \"\"2\"\"\",\"a; b\"\r\n\r\n,Second,\r\n")
+    assert got.len() == 2
+    assert got[0].author == "Doe, J"
+    assert got[0].text == "Line 1\nLine \"2\""
+    assert got[0].tags == ["a", "b"]
+    assert got[1].text == "Second"
+}
+
+test "TXT: one quote per line" { assert rows("q.txt", "One\r\n\r\n  Two  \n").len() == 2 }
+
+test "the plan finds duplicates in the book and in the file" {
+    let b = Book {}
+    let _ = try b.save(Quote { id: "1", text: "Hello world" }, 1)
+    let p = plan_import(b, rows("q.txt", "hello, world!\nNew\nNEW\n"))
+    assert p.found == 3
+    assert p.duplicates == 2
+    assert p.rows.len() == 1
+    assert b.quotes.len() == 1
+}
+
+test "import creates the collections named in the file once" {
+    let b = Book {}
+    let rng = Rng.new(1)
+    let _ = try b.name_collection("c0", "Calm")
+    let p = plan_import(b, rows("q.csv", "quote,collection\nA,calm\nB,Work\nC,work\nD,\n"))
+    provide { Clock.Fixed } { apply_import(mut b, p, "*", mut rng) }
+    assert b.collections.len() == 2
+    assert b.quotes[0].collection == "c0"
+    assert b.quotes[1].collection == b.quotes[2].collection
+    assert b.quotes[3].collection == ""
+}
+
+priv fn drawn_book(mut t: std.Tape) -> Book {
+    let b = Book { collections: [Collection { id: "c", name: "Name, \"x\"" }] }
+    for i in 0..t.pick(6) {
+        let q = Quote { id: "$i", text: t.utf8(24), author: t.utf8(10).trim(), source: t.utf8(8).trim(), favorite: t.bool() }
+        if t.bool() { q.collection = "c" }
+        if t.bool() { q.tags = ["a", "b c"] }
+        let _ = try b.save(q, i)
+    }
+    b
+}
+
+test "export then import returns the same quotes, as JSON and CSV" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let b = drawn_book(mut t)
+        let ids: Vec<u64> = [i for i in 0..b.quotes.len()]
+        for name in ["q.json", "q.csv"] {
+            let body = if name == "q.csv" { export_csv(b, ids) } else { export_json(b, ids) }
+            let back = read_quotes(name, body) ?? []
+            if back.len() != b.quotes.len() { return false }
+            for i in 0..back.len() { if back[i] != row_of(b, b.quotes[i]) { return false } }
+        }
+        true
+    }
+}
+
+test "backup round trip, and refusal of foreign or damaged files" {
+    let b = Backup { created: "2026-01-01" }
+    b.book = Book { quotes: [Quote { id: "1", text: "A 🌲 \"b\"" }] }
+    let _ = b.library.add(test_wallpaper("w", 100, 50), 3)
+    b.repos.push(Repo { id: "r", kind: .Quotes, url: "https://example.org/q.json" })
+    let back = read_backup(std.json.encode_pretty(b)) ?? Backup {}
+    assert back == b
+    for bad in ["", "{}", "[]", "{\"app\":\"other\"}", "{\"app\":\"quotewall\",\"schemaVersion\":99}", "{\"app\":\"quotewall\",\"book\":7}"] {
+        assert (try read_backup(bad)).is_err()
+    }
+}
+
+test "a backup never claims offline copies and drops unsafe sources" {
+    let b = Backup {}
+    let _ = b.library.add(test_wallpaper("w", 100, 50), 3)
+    let _ = b.library.set_copy("w", .Offline, 100, "")
+    b.repos.push(Repo { id: "r", kind: .Quotes, url: "http://example.org/q.json" })
+    let back = read_backup(std.json.encode(b)) ?? Backup {}
+    assert back.library.items[0].copy == .Remote
+    assert back.repos.is_empty()
+}
+
+test "merging adds what is missing and keeps what exists" {
+    let mine = UserData { book: Book { quotes: [Quote { id: "1", text: "mine" }] } }
+    let b = Backup { book: Book { quotes: [Quote { id: "1", text: "theirs" }, Quote { id: "2", text: "new" }] } }
+    merge_backup(mut mine, b)
+    assert mine.book.quotes.len() == 2
+    assert mine.book.quotes[0].text == "mine"
+    let once = mine.clone()
+    merge_backup(mut mine, b)
+    assert mine == once
+}
+
+test "only https addresses are fetched or linked" {
+    for good in ["https://example.org/a.json", "http://localhost:8080/a.json", "http://127.0.0.1/a"] { assert secure_url(good) }
+    for bad in ["http://example.org/", "ftp://example.org/", "javascript:alert(1)", "https://u:p@example.org/", "https://", "example.org", "data:text/html,x", ""] {
+        assert !secure_url(bad)
+        assert safe_url(bad) == ""
+    }
+    assert safe_url("//example.org/x") == "https://example.org/x"
+}
+
+test "empty fields written as null still import" {
+    let r = rows("q.json", "[{\"text\":\"One.\",\"author\":null,\"tags\":null,\"source\":\"Letters\",\"notes\":null},{\"quote\":\"Two.\",\"name\":\"Ann\",\"favorite\":null},{\"text\":3}]")
+    assert r.len() == 3 && r[0].text == "One." && r[0].author.is_empty() && r[0].source == "Letters"
+    assert r[1].text == "Two." && r[1].author == "Ann" && r[2].text.is_empty()
+}
+
+test "a backup with templates from before 0.12.0 still loads" {
+    let old = "{\"app\":\"quotewall\",\"schemaVersion\":1,\"book\":{\"quotes\":[{\"id\":\"1\",\"text\":\"kept\"}]},\"templates\":[{\"id\":\"t\",\"name\":\"Mine\",\"style\":{}}]}"
+    let b = read_backup(old) ?? Backup {}
+    assert b.book.quotes.len() == 1
+}

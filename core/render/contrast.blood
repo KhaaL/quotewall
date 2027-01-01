@@ -1,0 +1,51 @@
+/// Automatic readability from the pixels behind the text. Deterministic, no model.
+namespace qw
+
+@derive(Copy, Eq, Show)
+pub struct Tone {
+    /// Mean luminance, 0 to 255.
+    pub mean: f64
+    /// Mean absolute deviation from it.
+    pub spread: f64
+}
+
+/// Samples at most 64 by 64 points of a rectangle.
+pub fn tone_behind(img: image.Image, l: Layout) -> Tone {
+    let w = img.w.to_f64()
+    let h = img.h.to_f64()
+    let x0 = bound(l.x, 0.0, w - 1.0)
+    let y0 = bound(l.y, 0.0, h - 1.0)
+    let bw = bound(l.w, 1.0, w - x0)
+    let bh = bound(l.h, 1.0, h - y0)
+    let vals: Vec<f64> = Vec.with_capacity(4096)
+    let sum: f64 = 0.0
+    for j in 0..64u64 {
+        for i in 0..64u64 {
+            let x = (x0 + bw * i.to_f64() / 64.0).to_u64()
+            let y = (y0 + bh * j.to_f64() / 64.0).to_u64()
+            let p = (y * img.w.to_u64() + x) * 4
+            let v = 0.2126 * img.pixels[p].to_f64() + 0.7152 * img.pixels[p + 1].to_f64() + 0.0722 * img.pixels[p + 2].to_f64()
+            vals.push(v)
+            sum += v
+        }
+    }
+    let mean = sum / 4096.0
+    let dev: f64 = 0.0
+    for v in vals { dev += if v > mean { v - mean } else { mean - v } }
+    Tone { mean, spread: dev / 4096.0 }
+}
+
+/// Black or white text, with a shadow, and a translucent box on busy backgrounds.
+pub fn readable(s: Style, t: Tone) -> Style {
+    let n = s.clone()
+    let light = t.mean < 150.0
+    let ink: str = if light { "#ffffff" } else { "#111111" }
+    let back: str = if light { "#000000" } else { "#ffffff" }
+    n.text.color = ink.clone()
+    n.author.color = ink
+    n.shadow_color = back.clone()
+    n.box_color = back
+    n.shadow = std.f64.max(s.shadow, 0.35)
+    if t.spread > 45.0 { n.box_opacity = std.f64.max(s.box_opacity, 0.4) }
+    n
+}

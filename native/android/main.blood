@@ -1,0 +1,316 @@
+/// The calls that `org.bloodlang.ui.BloodView` makes on its own thread.
+namespace qw.android
+
+struct Shell {
+    app: qw.native.Native
+    surface: ui.android.Surface<qw.native.Msg>
+    started: bool = false
+    reading: bool = false
+    /// The projection for screen readers.
+    reader: Vec<u8> = []
+    /// The field with the keyboard, for `blood_android_editor`.
+    field: Option<u64> = .None
+}
+
+/// Codes of `BloodView.postEvent`, also listed in `Engine.java`.
+const POST_EVENT: i32 = 1
+/// u32 key length, key, u32 width, u32 height, RGBA.
+const POST_PICTURE: i32 = 2
+/// The key.
+const POST_NO_PICTURE: i32 = 3
+/// JSON `Phone`.
+const POST_PHONE: i32 = 4
+
+@derive(Copy, std.Json)
+struct Phone {
+    night: bool = false
+    density: f32 = 2.0
+}
+
+const ESCAPE: i32 = 27
+const SUBMIT_NEXT: i32 = 1
+
+/// Commands of this adapter that the core does not know about.
+@derive(Copy, std.Json)
+enum Own { Ready {} }
+
+pub fn main() -> u8 { 0 }
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
+    let _ = reserved
+    if Bridge.register(vm) != 0 { return -1 }
+    Bridge.register_view(vm)
+}
+
+@export("blood_android_open")
+pub fn open(state: [u8]) -> u64 needs { Bridge } {
+    // The documents on disk are the saved state.
+    let _ = state
+    provide { HostEntropy } {
+        let surface = ui.android.Surface.new<qw.native.Msg>(512, ui.tokens.Theme.Light)
+        std.hot.box_new<Shell>(Shell { app: qw.native.Native.new(qw.App.new()), surface: move surface })
+    }
+}
+
+@export("blood_android_close")
+pub fn close(h: u64) -> bool { std.hot.try_box_take<Shell>(h) is .Some(_) }
+
+@export("blood_android_snapshot")
+pub fn snapshot(h: u64, mut out: [u8]) -> u64 { 0 }
+
+@export("blood_android_editor")
+pub fn editor(h: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<Shell>(h) else { return 0 }
+    defer { std.hot.box_put<Shell>(h, move s) }
+    let .Some(i) = s.field else { return 0 }
+    if i >= s.app.fields.len() { return 0 }
+    let id = s.surface.inner.window.focused()
+    s.app.fields[i].edit.write(s.surface, id, mut out)
+}
+
+@export("blood_android_reader")
+pub fn reader(h: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<Shell>(h) else { return 0 }
+    defer { std.hot.box_put<Shell>(h, move s) }
+    let n = s.reader.len()
+    if out.len() >= n { let _ = std.slice.copy_bytes(mut out, s.reader) }
+    n
+}
+
+@export("blood_android_event")
+pub fn event(h: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64, reduced: bool, text: [u8]) -> u32 needs { ui.WindowHost, Bridge } {
+    let .Some(s) = std.hot.try_box_take<Shell>(h) else { return 0 }
+    defer { std.hot.box_put<Shell>(h, move s) }
+    s.surface.inner.window.motion.pref = if reduced { .Instant } else { .Full }
+    if !s.started {
+        s.started = true
+        let _ = ui.android.font(h, ui.FACE_REGULAR, "fonts/Inter.ttf", 400, false)
+        let _ = ui.android.font(h, ui.FACE_SEMIBOLD, "fonts/Inter.ttf", 600, false)
+        let _ = ui.android.font(h, ui.FACE_USER, "fonts/Lora.ttf", 400, false)
+        let _ = s.surface.reader_enabled(ui.engine.HostEvent { kind: ui.android.EV_ACCESS, mods: 0, a: 0, b: 0, t_ns: now })
+        send(std.json.encode<Vec<Own>>([.Ready {}]))
+    }
+    s.take(h, ui.engine.HostEvent { kind, mods, a, b, t_ns: now }, text)
+    s.settle(h)
+    if kind == ui.engine.EV_TICK { s.draw(h) }
+    let asks = s.surface.requests(if s.field.is_some() { 1 } else { 0 }, false)
+    // Android would turn an upward drag into scrolling.
+    if kind == ui.engine.EV_DOWN && s.on_preview(a.to_f32() / 16.0, b.to_f32() / 16.0) { asks = asks | ui.android.REQ_CAPTURE }
+    if s.app.can_back() { asks | ui.android.REQ_BACK } else { asks }
+}
+
+priv fn Shell.on_preview(s: Shell, x: f32, y: f32) -> bool {
+    if s.app.app.dialog != .None || s.app.full() || !(s.app.menu is .None) { return false }
+    let .Some(r) = s.surface.inner.window.rect_of(qw.native.grab_id()) else { return false }
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+priv fn send(json: str) needs { Bridge } { Bridge.run(std.bytes.of_str(json), json.len()) }
+
+priv fn Shell.take(mut s: Shell, h: u64, ev: ui.engine.HostEvent, text: [u8]) needs { ui.WindowHost } {
+    match ev.kind {
+        ui.android.EV_EDGES => {
+            if ui.android.Edges.decode(text) is .Some(e) {
+                let all = e.combined()
+                if all != s.app.edges {
+                    s.app.edges = all
+                    s.surface.inner.window.invalidate()
+                }
+            }
+            return
+        },
+        ui.android.EV_TEXT_SCALE => {
+            s.app.curve = [x for x in text]
+            s.app.settle()
+            s.surface.inner.window.invalidate()
+            return
+        },
+        ui.android.EV_EXTERNAL => {
+            s.answer(h, ev.a, text)
+            s.surface.inner.window.invalidate()
+            return
+        },
+        ui.android.EV_ACCESS => {
+            s.reading = s.surface.reader_enabled(ev)
+            s.reader = []
+            return
+        },
+        ui.android.EV_ACCESS_ACTION => {
+            s.reader_action(ev, text)
+            return
+        },
+        ui.android.EV_EDIT | ui.android.EV_EDITOR_HEIGHT => {
+            s.edit(ev, text)
+            return
+        },
+        ui.android.EV_SUBMIT => {
+            s.submit(ev, text)
+            return
+        },
+        // The page moves with `EV_EDGES`, which reports every step of the keyboard as well.
+        ui.android.EV_IME | ui.android.EV_PINCH | ui.android.EV_BACK => { return },
+        ui.engine.EV_RESIZE => {
+            let size = ui.Size { w: ev.a.to_f32() / 16.0, h: ev.b.to_f32() / 16.0 }
+            if size != s.app.size {
+                s.app.size = size
+                s.app.settle()
+            }
+        },
+        ui.engine.EV_KEY => {
+            if ev.a == ESCAPE && s.app.can_back() {
+                s.surface.inner.window.input(mut s.app, .Focus { id: ui.Id.none() })
+                s.app.back()
+                s.surface.inner.window.key_handled = true
+                s.surface.inner.window.invalidate()
+                return
+            }
+        },
+        _ => {},
+    }
+    ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+}
+
+/// Something Java posted.
+priv fn Shell.answer(mut s: Shell, h: u64, code: i32, data: [u8]) needs { ui.WindowHost } {
+    match code {
+        POST_EVENT => { s.app.queue.push(std.json.decode_bytes<qw.Event>(data) catch { _ => return }) },
+        POST_PHONE => {
+            let p = std.json.decode_bytes<Phone>(data) catch { _ => return }
+            s.app.night = p.night
+            s.app.density = p.density
+            s.app.settle()
+        },
+        POST_NO_PICTURE => {
+            let parts = [p.clone() for p in std.text.from_utf8_lossy(data).split("\n")]
+            s.app.no_picture(parts[0], if parts.len() > 1 { parts[1] } else { "" })
+        },
+        POST_PICTURE => {
+            if data.len() < 12 { return }
+            let n = std.bytes.load_u32_le(data, 0).to_u64()
+            if data.len() < 12 + n { return }
+            let key = std.text.from_utf8_lossy(data[4..4 + n])
+            let w = std.bytes.load_u32_le(data, 4 + n)
+            let high = std.bytes.load_u32_le(data, 8 + n)
+            s.show_picture(h, key, data[12 + n..data.len()], w, high)
+        },
+        _ => {},
+    }
+}
+
+priv fn Shell.show_picture(mut s: Shell, h: u64, key: str, rgba: [u8], w: u32, high: u32) needs { ui.WindowHost } {
+    let id = ui.WindowHost.image(h, 0, rgba, w.to_u64(), high.to_u64())
+    if id == 0 {
+        // No room beside the old version of this picture. Free that first.
+        if s.app.find_pic(key) is .Some(i) {
+            if s.app.pics[i].state == .Ready {
+                let _ = ui.WindowHost.release_image(h, s.app.pics[i].image.raw.to_u64())
+                s.app.pics[i].state = .Loading
+                id = ui.WindowHost.image(h, 0, rgba, w.to_u64(), high.to_u64())
+            }
+        }
+    }
+    if id == 0 { s.app.no_picture(key) } else { s.app.picture(key, ui.ImageId { raw: id.to_u32() }, w, high) }
+}
+
+/// Typing. The core hears of it when the field filters a list.
+priv fn Shell.edit(mut s: Shell, ev: ui.engine.HostEvent, data: [u8]) {
+    for i in 0..s.app.fields.len() {
+        for id in qw.native.field_ids(s.app.fields[i].name) {
+            if s.app.fields[i].edit.receive(id, ev, data) {
+                if ev.kind == ui.android.EV_EDIT { s.app.edited(i) }
+                s.surface.inner.window.invalidate()
+                return
+            }
+        }
+    }
+}
+
+/// The keyboard's action key.
+priv fn Shell.submit(mut s: Shell, ev: ui.engine.HostEvent, data: [u8]) {
+    if ev.a == SUBMIT_NEXT || data.len() < 16 { return }
+    let target = std.bytes.load_u64_le(data, 0)
+    for i in 0..s.app.fields.len() {
+        for id in qw.native.field_ids(s.app.fields[i].name) {
+            if id.bits == target {
+                s.app.entered(i)
+                s.surface.inner.window.input(mut s.app, .Focus { id: ui.Id.none() })
+                s.surface.inner.window.invalidate()
+                return
+            }
+        }
+    }
+}
+
+priv fn Shell.reader_action(mut s: Shell, ev: ui.engine.HostEvent, data: [u8]) {
+    if ev.mods != ui.android.SET_TEXT {
+        let _ = s.surface.scroll_page(ev)
+        return
+    }
+    let target = ui.engine.a11y_event_id(ev)
+    for i in 0..s.app.fields.len() {
+        for id in qw.native.field_ids(s.app.fields[i].name) {
+            if id == target {
+                let value = std.text.from_utf8_lossy(data)
+                let end = value.len()
+                s.app.fields[i].edit.set(move value, end, end)
+                s.app.edited(i)
+                s.surface.inner.window.invalidate()
+                return
+            }
+        }
+    }
+}
+
+/// Runs queued events, then sends commands to Java and frees pictures.
+priv fn Shell.settle(mut s: Shell, h: u64) needs { ui.WindowHost, Bridge } {
+    if !s.app.queue.is_empty() {
+        provide { HostClock } { s.app.run() }
+        s.surface.inner.window.invalidate()
+        let cmds: Vec<qw.Cmd> = []
+        for c in s.app.app.take_cmds() {
+            match c {
+                .ScrollTop {} => s.scroll_top(),
+                // `Native.settle` follows the theme.
+                .Theme { .. } => {},
+                _ => cmds.push(c.clone()),
+            }
+        }
+        if !cmds.is_empty() { send(std.json.encode(cmds)) }
+    }
+    if !s.app.wants.is_empty() { send(std.json.encode(std.mem.take(mut s.app.wants))) }
+    for image in std.mem.take(mut s.app.freed) { let _ = ui.WindowHost.release_image(h, image.raw.to_u64()) }
+}
+
+priv fn Shell.scroll_top(mut s: Shell) {
+    let id = qw.native.page_scroll()
+    let y = s.surface.inner.window.scroll_of(id)
+    for range in s.surface.inner.window.routing.displayed.scrolls {
+        if range.key == id.bits {
+            let now = s.surface.inner.window.now_ns
+            let _ = s.surface.inner.window.eph.scroll_by(id, -y, range.most, now)
+            s.surface.inner.window.scroll_moved = true
+            return
+        }
+    }
+}
+
+priv fn Shell.draw(mut s: Shell, h: u64) needs { ui.WindowHost, Bridge } {
+    s.surface.step(s.app, h)
+    let id = s.surface.inner.window.focused()
+    s.field = .None
+    if !id.is_none() {
+        for i in 0..s.app.fields.len() {
+            for fid in qw.native.field_ids(s.app.fields[i].name) { if fid == id && s.surface.overlay(id) { s.field = .Some(i) } }
+        }
+    }
+    s.surface.show(h)
+    if s.reading { s.reader = s.surface.project_reader([]) }
+    if s.surface.inner.window.rect_of(s.app.grid_id()) is .Some(r) {
+        if s.app.looked(r.y, s.app.size.h) {
+            s.app.settle()
+            s.surface.inner.window.invalidate()
+            s.settle(h)
+        }
+    }
+}

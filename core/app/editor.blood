@@ -1,0 +1,406 @@
+/// The composition editor: choosing, randomizing, styling, previewing and exporting.
+namespace qw
+
+/// Longest side of the editor preview, in pixels.
+pub const PREVIEW_SIDE: u32 = 1000
+/// Pixels of the full-screen preview. Four bytes each fill the 7 MB that `native/ui` leaves for it.
+pub const FULL_PREVIEW_AREA: f64 = 1_750_000.0
+
+pub fn App.use_wallpaper(mut a: App, w: Wallpaper) {
+    if !w.terms().usable() {
+        a.say("This image has no license that allows changes, so it cannot be composed.")
+        return
+    }
+    a.editor.comp.wallpaper = .Some(w.clone())
+    a.editor.comp.backdrop.kind = "image"
+    a.editor.comp.style.pan_x = 0.5
+    a.editor.comp.style.pan_y = 0.5
+    a.editor.comp.style.zoom = 1.0
+    a.save("editor")
+}
+
+pub fn App.use_quote(mut a: App, q: Quote) {
+    a.editor.comp.quote_id = q.id.clone()
+    a.editor.comp.quote = q.text.clone()
+    a.editor.comp.author = q.author.clone()
+    a.editor.comp.quote_url = q.url.clone()
+    a.editor.comp.quote_source = q.source.clone()
+    a.save("editor")
+}
+
+/// Whether the image can be loaded now. Without a network only stored images, those in folders and those in the app can.
+priv fn App.reachable(a: App, w: Wallpaper) -> bool { a.host.online || w.on_phone() || w.built_in() || a.is_offline(w.id) }
+
+/// Wallpapers the random button may draw from.
+pub fn App.wallpaper_pool(a: App) -> Vec<Wallpaper> {
+    let src = a.settings.random_wallpaper.clone()
+    let out: Vec<Wallpaper> = []
+    match src {
+        "all" => {
+            // An image that is both a favorite and in a source counts once.
+            for f in a.data.library.items { if f.wallpaper.terms().usable() && a.reachable(f.wallpaper) { out.push(f.wallpaper.clone()) } }
+            for r in a.data.repos {
+                if r.enabled { for w in r.wallpapers { if w.terms().usable() && a.reachable(w) && !a.data.library.has(w.id) { out.push(w.clone()) } } }
+            }
+        },
+        "favorites" => {
+            for f in a.data.library.items {
+                if f.wallpaper.terms().usable() && a.reachable(f.wallpaper) { out.push(f.wallpaper.clone()) }
+            }
+        },
+        _ => {
+            for r in a.data.repos {
+                if r.enabled && src == "repo:${r.id}" { for w in r.wallpapers { if w.terms().usable() { out.push(w.clone()) } } }
+            }
+        },
+    }
+    out
+}
+
+pub fn App.quote_pool(a: App) -> Vec<Quote> {
+    let src = a.settings.random_quote.clone()
+    if src == "mine" {
+        return [a.data.book.quotes[i].clone() for i in a.data.book.select(a.settings.random_filter)]
+    }
+    for r in a.data.repos { if r.enabled && src == "repo:${r.id}" { return r.quotes.clone() } }
+    []
+}
+
+/// Draws another wallpaper. Never touches the quote or the style's typography.
+pub fn App.random_wallpaper(mut a: App) -> bool {
+    if a.editor.lock_wallpaper { return false }
+    let pool = a.wallpaper_pool()
+    let last: Option<u64> = .None
+    if a.editor.comp.wallpaper is .Some(cur) { last = pool.find_index({ w => w.id == cur.id }) }
+    let .Some(i) = a.rng.pick(pool.len(), last) else {
+        a.say("No wallpapers to choose from. Change the random source, or add images.")
+        return false
+    }
+    a.use_wallpaper(pool[i])
+    true
+}
+
+/// Draws another quote. Never touches the wallpaper.
+pub fn App.random_quote(mut a: App) -> bool {
+    if a.editor.lock_quote { return false }
+    let pool = a.quote_pool()
+    let cur = a.editor.comp.quote_id.clone()
+    let last = pool.find_index({ q => q.id == cur })
+    let .Some(i) = a.rng.pick(pool.len(), last) else {
+        a.say("No quotes to choose from. Change the random source, or add quotes.")
+        return false
+    }
+    a.use_quote(pool[i])
+    true
+}
+
+/// Sets one style field from a form control. Unknown fields answer `false`.
+pub fn set_style(mut c: Composition, key: str, value: str) -> bool {
+    let n = std.num.parse_f64(value) ?? 0.0
+    let on = value == "true"
+    let author = key.starts_with("author.")
+    if author || key.starts_with("text.") {
+        let t = if author { c.style.author.clone() } else { c.style.text.clone() }
+        let sub: str = if author { key[7..].clone() } else { key[5..].clone() }
+        match sub {
+            "family" => { t.family = value.clone() },
+            "size" => { t.size = n },
+            "weight" => { t.weight = n.to_u32() },
+            "italic" => { t.italic = on },
+            "color" => {
+                t.color = value.clone()
+                // A color the user picks must show.
+                c.style.auto_contrast = false
+            },
+            "opacity" => { t.opacity = n / 100.0 },
+            "spacing" => { t.spacing = n },
+            _ => { return false },
+        }
+        if author { c.style.author = t } else { c.style.text = t }
+        return true
+    }
+    match key {
+        "show_author" => { c.style.show_author = on },
+        "align" => { c.style.align = value.clone() },
+        "line_height" => { c.style.line_height = n / 100.0 },
+        "max_width" => { c.style.max_width = n / 100.0 },
+        "x" => { c.style.x = n / 100.0 },
+        "y" => { c.style.y = n / 100.0 },
+        "shadow" => { c.style.shadow = n / 100.0 },
+        "shadow_color" => {
+            c.style.shadow_color = value.clone()
+            c.style.auto_contrast = false
+        },
+        "outline" => { c.style.outline = n },
+        "outline_color" => { c.style.outline_color = value.clone() },
+        "box_color" => {
+            c.style.box_color = value.clone()
+            c.style.auto_contrast = false
+        },
+        "box_opacity" => { c.style.box_opacity = n / 100.0 },
+        "box_padding" => { c.style.box_padding = n },
+        "box_radius" => { c.style.box_radius = n },
+        "auto_contrast" => { c.style.auto_contrast = on },
+        "fit" => { c.style.fit = value.clone() },
+        "zoom" => { c.style.zoom = n / 100.0 },
+        "pan_x" => { c.style.pan_x = n / 100.0 },
+        "pan_y" => { c.style.pan_y = n / 100.0 },
+        "brightness" => { c.style.brightness = n / 100.0 },
+        "contrast" => { c.style.contrast = n / 100.0 },
+        "saturation" => { c.style.saturation = n / 100.0 },
+        "grayscale" => { c.style.grayscale = on },
+        "blur" => { c.style.blur = n },
+        // One slider: below zero darkens, above zero lightens.
+        "veil" => {
+            c.style.darken = std.f64.max(-n, 0.0) / 100.0
+            c.style.lighten = std.f64.max(n, 0.0) / 100.0
+        },
+        "vignette" => { c.style.vignette = n / 100.0 },
+        "shade" => { c.style.shade = n / 100.0 },
+        "safe_area" => { c.style.safe_area = on },
+        "safe_top" => { c.style.safe_top = n / 100.0 },
+        "safe_bottom" => { c.style.safe_bottom = n / 100.0 },
+        "safe_side" => { c.style.safe_side = n / 100.0 },
+        "backdrop" => { c.backdrop.kind = value.clone() },
+        "from" => { c.backdrop.from = value.clone() },
+        "to" => { c.backdrop.to = value.clone() },
+        "angle" => { c.backdrop.angle = n },
+        "credit" => { c.credit_on_image = on },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.set_size(mut a: App, w: u32, h: u32) -> bool {
+    if !dimensions_ok(w, h, a.settings.max_megapixels) {
+        a.say("Sizes must be 64 to 8192 pixels per side and at most ${a.settings.max_megapixels} megapixels.")
+        return false
+    }
+    a.editor.comp.style.width = w
+    a.editor.comp.style.height = h
+    a.save("editor")
+    true
+}
+
+/// Moves the text block by fractions of the canvas. The block stays inside its area. Within `near_x` and `near_y`,
+/// also fractions, it snaps to the middle and the edges of the area. A block that moves along one axis keeps its
+/// place on the other.
+pub fn App.drag_text(mut a: App, dx: f64, dy: f64, near_x: f64 = 0.0, near_y: f64 = 0.0) {
+    let r = a.editor.report
+    let room_x = r.aw - r.bw
+    let room_y = r.ah - r.bh
+    let s = a.editor.comp.style.clone()
+    let p = a.editor.pull ?? Pull { x: s.x, y: s.y, from_x: s.x, from_y: s.y }
+    if room_x > 0.001 { p.x += bound(dx, -10.0, 10.0) / room_x }
+    if room_y > 0.001 { p.y += bound(dy, -10.0, 10.0) / room_y }
+    let along_x = near_x > 0.0 && (p.x - p.from_x).abs() * room_x > near_x * 2.0
+    let along_y = near_y > 0.0 && (p.y - p.from_y).abs() * room_y > near_y * 2.0
+    let (x, guide_x) = snap(p.x, p.from_x, along_y, near_x, r.ax, room_x, r.bw)
+    let (y, guide_y) = snap(p.y, p.from_y, along_x, near_y, r.ay, room_y, r.bh)
+    if room_x > 0.001 { s.x = x }
+    if room_y > 0.001 { s.y = y }
+    a.editor.guide_x = guide_x
+    a.editor.guide_y = guide_y
+    a.editor.pull = .Some(p)
+    a.editor.comp.style = s
+}
+
+/// The position for `at` on one axis, and the line it snapped to. `hold` allows a snap to `from`, where the drag
+/// began. `edge` is the start of the area, `room` the way the block can move and `size` the block's length.
+priv fn snap(at: f64, from: f64, hold: bool, near: f64, edge: f64, room: f64, size: f64) -> (f64, Option<f64>) {
+    let free = bound(at, 0.0, 1.0)
+    if near <= 0.0 || room <= 0.001 { return (free, .None) }
+    // A block with little room keeps free places between the lines.
+    let reach = std.f64.min(near / room, 0.125)
+    for line in [0.5f64, 0.0, 1.0] { if (free - line).abs() <= reach { return (line, .Some(edge + line * (room + size))) } }
+    if hold && (free - from).abs() <= reach { return (from, .Some(edge + from * room + size / 2.0)) }
+    (free, .None)
+}
+
+/// Restores `part`: `text` for typography and position, `image` for framing and adjustments.
+pub fn App.reset_style(mut a: App, part: str) {
+    let old = a.editor.comp.style.clone()
+    let new = a.fresh_composition().style
+    let keep = if part == "image" { old.clone() } else { new.clone() }
+    let img = if part == "image" { new } else { old.clone() }
+    a.editor.comp.style = Style {
+        fit: img.fit.clone(), zoom: img.zoom, pan_x: img.pan_x, pan_y: img.pan_y, brightness: img.brightness,
+        contrast: img.contrast, saturation: img.saturation, grayscale: img.grayscale, blur: img.blur,
+        darken: img.darken, lighten: img.lighten, vignette: img.vignette, shade: img.shade,
+        width: old.width, height: old.height, safe_area: old.safe_area, safe_top: old.safe_top,
+        safe_bottom: old.safe_bottom, safe_side: old.safe_side, ..keep
+    }
+    a.save("editor")
+}
+
+priv fn App.source(a: App, want: u32) -> SourceRef { a.source_of(a.editor.comp, want) }
+
+/// Where to load the image of `c` from. `want` is the width needed.
+pub fn App.source_of(a: App, c: Composition, want: u32) -> SourceRef {
+    if c.backdrop.kind != "image" { return SourceRef {} }
+    let .Some(w) = c.wallpaper else { return SourceRef {} }
+    // The stored copy can be smaller than the original. Fetch more pixels when online.
+    let enough = w.provider != "commons" || want <= OFFLINE_WIDTH || w.width <= OFFLINE_WIDTH
+    SourceRef { id: w.id.clone(), url: w.source_for(want), offline: a.is_offline(w.id) && (enough || !a.host.online) }
+}
+
+/// Requests a preview when the composition differs from the last one drawn.
+pub fn App.preview(mut a: App) {
+    if a.screen != "create" || !a.loaded { return }
+    a.editor.comp.style = a.editor.comp.style.normalized(a.settings.max_megapixels)
+    a.editor.comp.backdrop = a.editor.comp.backdrop.normalized()
+    if a.editor.comp.wallpaper.is_none() && a.editor.comp.backdrop.kind == "image" { a.editor.comp.backdrop.kind = "gradient" }
+    let spec = std.json.encode(a.editor.comp)
+    let src = a.source(1280)
+    let key = "$spec${src.offline}${a.editor.full}"
+    if key == a.editor.last { return }
+    a.editor.last = key
+    a.editor.seq += 1
+    let s = a.editor.comp.style.clone()
+    let k = if a.editor.full {
+        std.num.min<f64>((FULL_PREVIEW_AREA / (s.width.to_f64() * s.height.to_f64())).sqrt(), 1.0)
+    } else {
+        PREVIEW_SIDE.to_f64() / std.num.max(s.width, s.height).to_f64()
+    }
+    let w = std.num.max((s.width.to_f64() * k + 0.5).to_u32(), 1)
+    let h = std.num.max((s.height.to_f64() * k + 0.5).to_u32(), 1)
+    a.cmds.push(.Render { seq: a.editor.seq, spec, src, w, h })
+}
+
+/// Why the composition cannot be exported, or empty.
+pub fn App.export_block(a: App) -> str {
+    if a.editor.comp.backdrop.kind == "image" {
+        if a.editor.comp.wallpaper is .Some(w) {
+            if !w.terms().usable() { return "The license of this image does not allow a changed version." }
+            if !a.reachable(w) { return "You are offline and this image is not stored on this device." }
+        }
+    }
+    ""
+}
+
+/// `to` is `file`, `share` or a screen this host offers. Anything else saves a file.
+pub fn App.export(mut a: App, to: str) {
+    let why = a.export_block()
+    if !why.is_empty() {
+        a.say(why)
+        return
+    }
+    if !a.editor.stage.is_empty() { return }
+    let c = a.editor.comp.clone()
+    let want: u32 = 0
+    if c.backdrop.kind == "image" {
+        if c.wallpaper is .Some(w) { want = wanted_width(c.style, w.width, w.height) }
+    }
+    let goal: str = if to == "share" || a.host.targets.contains(to) { to.clone() } else { "file" }
+    a.dialog = .None
+    a.editor.stage = "Starting"
+    a.editor.error = ""
+    a.cmds.push(.Export {
+        spec: std.json.encode(c), src: a.source(want), format: a.settings.format.clone(), quality: a.settings.quality,
+        name: "${safe_filename(a.editor.filename)}.${extension(a.settings.format)}", credit: credits(c), to: goal,
+    })
+}
+
+/// The credit file of a composition, or empty when nothing in it asks for one.
+pub fn credits(c: Composition) -> str {
+    let out: str = ""
+    if c.backdrop.kind == "image" { if c.wallpaper is .Some(w) { if w.terms().needs_credit() { out = credit_note(w) } } }
+    if !c.quote.is_empty() && c.quote_url.contains("wikiquote.org/") {
+        if !out.is_empty() { out.push("\n") }
+        out.push("Quote credit\n============\n\nFrom Wikiquote, by its contributors, $WIKIQUOTE_LICENSE.\n\nSource:  ${c.quote_url}\nTerms:   https://creativecommons.org/licenses/by-sa/4.0/\n")
+    } else if !c.quote.is_empty() && !posted_by(c.quote_source).is_empty() {
+        if !out.is_empty() { out.push("\n") }
+        out.push("Quote credit\n============\n\nFrom a Mastodon post by ${posted_by(c.quote_source)}.\n\nSource:  ${c.quote_url}\n\nThe author holds the rights in the words. Ask before you publish the wallpaper.\n")
+    }
+    out
+}
+
+/// The text file that accompanies images whose license requires attribution.
+pub fn credit_note(w: Wallpaper) -> str {
+    let out: str = "Image credit\n============\n\n${w.credit()}\n\n"
+    out.push("Title:   ${w.title}\nAuthor:  ${w.author}\n")
+    if !w.author_url.is_empty() { out.push("Profile: ${w.author_url}\n") }
+    out.push("Source:  ${w.source_url}\nLicense: ${w.license}\n")
+    if !w.license_url.is_empty() { out.push("Terms:   ${w.license_url}\n") }
+    out.push("\nChanges: cropped and scaled, colors adjusted where set, text added with QuoteWall.\n")
+    out.push("Keep this credit with the wallpaper when you share it.\n")
+    if w.terms() == .CcBySa { out.push("Share-alike: if you publish the wallpaper, publish it under ${w.license} or a compatible license.\n") }
+    out
+}
+
+pub fn App.exported(mut a: App, bytes: f64, name: str, to: str) {
+    a.editor.stage = ""
+    let c = a.editor.comp.clone()
+    let credit = !credits(c).is_empty()
+    match to {
+        "home" => a.say("The home screen has the new wallpaper"),
+        "lock" => a.say("The lock screen has the new wallpaper"),
+        "both" => a.say("Both screens have the new wallpaper"),
+        _ => { a.dialog = .Exported { bytes: bound(bytes, 0.0, 1.0e12).to_u64(), name: name.clone(), credit } },
+    }
+    a.remember(c)
+}
+
+priv fn App.remember(mut a: App, c: Composition) {
+    a.recents.retain { r => r != c }
+    let _ = try a.recents.insert(0, c.clone())
+    a.recents.truncate(MAX_RECENTS)
+    a.save("recents")
+}
+
+/// Whether the open composition is among the saved ones, unchanged.
+pub fn App.is_saved(a: App) -> bool { a.data.saved.find_index({ s => s.comp == a.editor.comp }).is_some() }
+
+/// Saves the open composition.
+pub fn App.keep(mut a: App) needs { Clock } {
+    if a.is_saved() { return }
+    let s = Saved { id: new_id("s", mut a.rng), created: Clock.now_ms(), comp: a.editor.comp.clone() }
+    let _ = try a.data.saved.insert(0, move s)
+    a.save("saved")
+    a.say("Saved. Images shows it under Saved wallpapers.")
+}
+
+/// Opens `c`. The composition it replaces goes to the recent ones, unless it is saved or holds nothing to lose.
+pub fn App.reopen(mut a: App, c: Composition) {
+    let old = a.editor.comp.clone()
+    if old != c && !a.is_saved() && (!old.quote.is_empty() || old.wallpaper.is_some()) { a.remember(old) }
+    a.editor.comp = c.clone()
+    a.save("editor")
+    a.screen = "create"
+    a.editor.last = ""
+}
+
+/// Whether a saved composition shows an image that `shown` accepts.
+pub fn App.saved_uses(a: App, shown: |Wallpaper| -> bool) -> bool {
+    for s in a.data.saved { if s.comp.backdrop.kind == "image" { if s.comp.wallpaper is .Some(w) { if shown(w) { return true } } } }
+    false
+}
+
+/// A user message for a render or export failure code.
+pub fn render_message(code: str) -> str {
+    match code {
+        "unsupported" => "This image format is not supported.",
+        "malformed" => "The image file is damaged.",
+        "too_large" => "The image is larger than this app can decode.",
+        "memory" => "This device ran out of memory. Choose a smaller output size.",
+        "font" => "A font could not be loaded. Reload the app and try again.",
+        "wallpaper" => "The system refused to set the wallpaper. Export the image and set it from your gallery.",
+        "saving" => "The file could not be saved. Check the free space on this device.",
+        "missing" => "The image is gone. It was moved or deleted, or its folder was removed from the app.",
+        "network" | "timeout" | "status" => "The image could not be downloaded.",
+        _ => "The image could not be drawn.",
+    }
+}
+
+/// The color that `set_style` changes under `key`.
+pub fn color_of(c: Composition, key: str) -> str {
+    match key {
+        "text.color" => c.style.text.color.clone(),
+        "author.color" => c.style.author.color.clone(),
+        "shadow_color" => c.style.shadow_color.clone(),
+        "outline_color" => c.style.outline_color.clone(),
+        "box_color" => c.style.box_color.clone(),
+        "from" => c.backdrop.from.clone(),
+        _ => c.backdrop.to.clone(),
+    }
+}

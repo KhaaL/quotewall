@@ -1,0 +1,91 @@
+# Started by hand: Actions, Release, Run workflow. Builds `main` without a signature, attaches the APK to a GitHub
+# release, signs the last three releases after an approval, and publishes them as an F-Droid repo on GitHub Pages.
+# The key belongs to the environment `signing`, which hands it out only on `main` and after the approval.
+name: Release
+on: workflow_dispatch
+permissions: {}
+concurrency: release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require passed checks, and look for a new version
+        run: |
+          result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=checks" --jq '.check_runs[0].conclusion')
+          if [ "$result" != success ]; then echo "::error::The checks of this commit have not passed: ${result:-none}"; exit 1; fi
+          version=$(sed -n "s/.*version: '\([0-9.]*\)', code:.*/\1/p" tools/native.mjs)
+          if [ -z "$version" ]; then echo "::error::tools/native.mjs has no version"; exit 1; fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" >/dev/null 2>&1; then echo "::notice::v$version is already released. Only the F-Droid repo is built again."; exit 0; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup
+        if: env.VERSION
+      - run: blood pkg fetch
+        if: env.VERSION
+
+      - name: Build the unsigned APK
+        if: env.VERSION
+        run: QUOTEWALL_UNSIGNED=1 node tools/native.mjs
+
+      - name: Make the release
+        if: env.VERSION
+        run: |
+          awk -v v="$VERSION" '/^## /{on = index($0, "## " v ",") == 1; next} on' CHANGELOG.md | sed '/./,$!d' > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" ".build/quotewall-$VERSION-unsigned.apk" --target "$GITHUB_SHA" --title "QuoteWall $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+
+  sign:
+    needs: release
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    environment: signing
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      # Everything is from Debian, so no package index can slip code in beside the key.
+      - name: Install the F-Droid tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates git fdroidserver apksigner >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Knows the address, also with a domain of your own.
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        id: pages
+      - name: Sign and build the index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_PACKAGE: app.quotewall
+          APP_CERT_SHA256: d60e12414db65d45c60a556ef1f255e13fd4edfd46d88f0c1c5c492457d38345
+          APP_KEY: ${{ secrets.APP_KEY }}
+          APP_KEY_PASSWORD: ${{ secrets.APP_KEY_PASSWORD }}
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+        run: python3 tools/fdroid/publish.py
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    needs: sign
+    runs-on: ubuntu-24.04
+    environment: github-pages
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

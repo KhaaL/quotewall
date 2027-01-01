@@ -1,0 +1,98 @@
+/// Reading the sources the user added: lists and quotes on a server, and quote files.
+namespace qw
+
+const JSON_LIMIT: u32 = 8_000_000
+pub const QUOTE_FILES: str = ".json,.csv,.txt"
+
+pub fn http_message(reason: str, status: u32) -> str {
+    match reason {
+        "timeout" => "The server took too long to answer.",
+        "too_large" => "The answer is larger than this app accepts.",
+        "status" => if status == 404 { "The server has no file at this address (404)." } else if status == 429 { "The server asked for fewer requests. Try again in a minute." } else { "The server answered with error $status." },
+        _ => "The server could not be reached. It may be down, or the address may be wrong.",
+    }
+}
+
+/// Reads a source again.
+pub fn App.refresh_repo(mut a: App, id: str) {
+    let .Some(i) = a.repo(id) else { return }
+    if a.data.repos[i].is_included() { return }
+    if a.data.repos[i].is_file() {
+        // Android hands over a file only when the user picks it.
+        a.cmds.push(.Pick { id: "repo:$id", accept: QUOTE_FILES.clone(), image: false })
+        return
+    }
+    if a.data.repos[i].is_folder() {
+        a.scan(id, true)
+        return
+    }
+    if a.data.repos[i].handle().is_some() {
+        a.gather_start(id)
+        return
+    }
+    let url = a.data.repos[i].url.clone()
+    a.cmds.push(.Http { id: "repo:$id", url, delay_ms: 0, timeout_ms: 20000, max_bytes: JSON_LIMIT })
+}
+
+pub fn App.repo_answer(mut a: App, id: str, body: str) needs { Clock } {
+    let .Some(i) = a.repo(id) else { return }
+    let r = a.data.repos[i].clone()
+    let now = Clock.now_ms()
+    let result = try {
+        if r.kind == .Wallpapers { read_wallpapers(mut r, body, now)? } else { read_remote_quotes(mut r, body, now)? }
+    }
+    match result {
+        .Ok(_) => {
+            let n = r.wallpapers.len() + r.quotes.len()
+            a.say("${r.name}: $n items")
+        },
+        .Err(e) => { r.error = e.message() },
+    }
+    a.data.repos[i] = move r
+    a.save("repos")
+    a.list_images()
+}
+
+/// A quote file from the phone: a new source when `id` is empty, otherwise the next version of one.
+pub fn App.repo_file(mut a: App, id: str, file: str, body: str) needs { Clock } {
+    let at = if id.is_empty() { a.data.repos.find_index({ r => r.url == "file:$file" }) } else { a.repo(id) }
+    if at.is_none() && !id.is_empty() { return }
+    let r = if at is .Some(i) { a.data.repos[i].clone() } else { Repo { id: new_id("r", mut a.rng), kind: .Quotes, url: "" } }
+    match (try read_quote_file(mut r, file, body, Clock.now_ms())) {
+        .Ok(_) => {
+            a.say("${r.name}: ${r.quotes.len()} quotes")
+            if at is .Some(i) { a.data.repos[i] = move r } else { a.data.repos.push(move r) }
+            a.dialog = .None
+            a.save("repos")
+        },
+        .Err(e) => {
+            if a.dialog is .AddRepo { url, .. } { a.dialog = .AddRepo { kind: .Quotes, url: url.clone(), error: e.message() } } else { a.say(e.message()) }
+        },
+    }
+}
+
+pub fn App.repo_failed(mut a: App, id: str, reason: str, status: u32) {
+    let .Some(i) = a.repo(id) else { return }
+    a.data.repos[i].error = http_message(reason, status)
+    a.save("repos")
+}
+
+pub fn App.add_repo(mut a: App, kind: RepoKind, url: str, name: str, alt: bool = false) needs { Clock } {
+    let link = url.trim()
+    if kind == .Quotes { if read_handle(link) is .Some(h) { link = h.url() } }
+    let error: str = ""
+    if !secure_url(link) {
+        error = if kind == .Quotes { "Enter a full https:// address, or a Mastodon account as @name@server." } else { "Enter a full https:// address." }
+    } else if a.data.repos.find_index({ r => r.url == link }).is_some() {
+        error = "This source is already added."
+    }
+    if !error.is_empty() {
+        a.dialog = .AddRepo { kind, url: link, error }
+        return
+    }
+    let id = new_id("r", mut a.rng)
+    a.data.repos.push(Repo { id: id.clone(), kind, url: link, name: name.trim(), alt_text: alt })
+    a.dialog = .None
+    a.save("repos")
+    a.refresh_repo(id)
+}

@@ -1,0 +1,195 @@
+/// `shots WIDTH HEIGHT PREVIEW.png SCREEN [dark] --headless-render OUT.png`, run in the root folder.
+/// The wallpapers are the samples in `examples/`. PREVIEW.png stands in for the editor's drawing.
+namespace qw.shots
+
+priv fn feed(mut m: qw.native.Native, act: str, id: str = "", value: str = "", fields: Vec<qw.Pair> = []) needs { qw.Clock } {
+    m.queue.push(qw.Event { act: act.clone(), id: id.clone(), value: value.clone(), fields: fields.clone() })
+    m.run()
+}
+
+priv fn pair(k: str, v: str) -> qw.Pair { qw.Pair { k: k.clone(), v: v.clone() } }
+
+priv fn scene(mut m: qw.native.Native, name: str, w: f32, h: f32, dark: bool) needs { qw.Clock, std.sys.Fs } {
+    let classics = std.sys.Fs.read_text("data/classics.json") catch { _ => {
+        return
+    } }
+    let samples = std.sys.Fs.read_text("examples/wallpapers.json") catch { _ => {
+        return
+    } }
+    feed(mut m, "boot", "", "", [pair("classics", classics), pair("wallpapers", samples), pair("schema", "1"), pair("share", "true"), pair("targets", "home,lock,both"), pair("online", "true"),
+        pair("screen_w", "${(w * 2.625 + 0.5).to_u32()}"), pair("screen_h", "${(h * 2.625 + 0.5).to_u32()}")])
+    if dark { feed(mut m, "theme", "", "dark") }
+    for q in [("Waves write and erase the same line all night.", "", "sea"), ("A quiet morning is a full one.", "M. Example", "calm, morning"), ("Begin with the smallest true thing.", "", "work")] {
+        feed(mut m, "quote_save", "", "", [pair("text", q.0), pair("author", q.1), pair("tags", q.2)])
+    }
+    feed(mut m, "source", "", "repo:wallpapers")
+    let ids: Vec<str> = [x.id.clone() for x in m.app.images.items]
+    if ids.len() < 5 { return }
+    for i in [0u64, 2, 3] { feed(mut m, "favorite", ids[i]) }
+    feed(mut m, "compose", ids[0])
+    feed(mut m, "toast_close")
+    if name.starts_with("create") || name == "snap" {
+        feed(mut m, "tab", if name.len() > 7 { name[7..].clone() } else { "pick" })
+        feed(mut m, "quote_use", m.app.data.book.quotes[0].id.clone())
+    } else {
+        feed(mut m, "go", if name is "quotes" | "settings" { name.clone() } else { "images" })
+    }
+    match name {
+        "favorites" => feed(mut m, "source", "", "favorites"),
+        "details" => feed(mut m, "details", ids[0]),
+        "edit" => feed(mut m, "quote_edit", m.app.data.book.quotes[1].id.clone()),
+        "pickwall" => feed(mut m, "pick_wallpaper"),
+        "pickquote" => feed(mut m, "pick_quote"),
+        "wallpaper" => {
+            feed(mut m, "compose", ids[0])
+            feed(mut m, "set_wallpaper")
+        },
+        "color" => {
+            feed(mut m, "compose", ids[0])
+            feed(mut m, "tab", "text")
+            m.menu = .Color { title: "Color", id: "text.color" }
+        },
+        "gradient" => {
+            feed(mut m, "compose", ids[0])
+            feed(mut m, "gradient")
+            feed(mut m, "gradient_use", "ocean")
+        },
+        "saved" => {
+            for i in 0..3u64 {
+                feed(mut m, "compose", ids[i * 2])
+                feed(mut m, "quote_use", m.app.data.book.quotes[i].id.clone())
+                feed(mut m, "keep")
+            }
+            // Leaving an unsaved wallpaper makes it a recent one.
+            feed(mut m, "compose", ids[1])
+            feed(mut m, "saved_open", m.app.data.saved[0].id.clone())
+            feed(mut m, "toast_close")
+            feed(mut m, "saved")
+        },
+        "soft" | "softnote" => {
+            feed(mut m, "compose", ids[0])
+            m.app.editor.report.scale = 1.5
+            if name == "softnote" { feed(mut m, "soft_note") }
+        },
+        "snap" => {
+            m.app.editor.report = qw.Report { bx: 0.15, by: 0.42, bw: 0.7, bh: 0.16 }
+            m.app.editor.guide_x = .Some(0.5)
+            m.app.editor.guide_y = .Some(0.5)
+            m.dragging = true
+        },
+        "position" | "export-size" | "adjust" => {
+            feed(mut m, "compose", ids[0])
+            feed(mut m, "tab", match name { "position" => "text", "adjust" => "image", _ => "export" })
+            m.unfolded = [match name { "position" => "place", "adjust" => "adjust", _ => "size" }]
+        },
+        "full" => {
+            feed(mut m, "compose", ids[0])
+            feed(mut m, "preview_open")
+        },
+        "menu" => { m.menu = .List { title: "Shape", act: "orient", id: "", cur: "portrait", items: [qw.native.Choice { value: "any", label: "Any shape" }, qw.native.Choice { value: "portrait", label: "Portrait" }] } },
+        "schema" => feed(mut m, "schema"),
+        "addquotes" => feed(mut m, "repo_new", "quotes"),
+        "add" => feed(mut m, "images_new"),
+        "empty" => {
+            for f in m.app.data.library.items.clone() { feed(mut m, "favorite", f.wallpaper.id) }
+            feed(mut m, "repo_toggle", "wallpapers")
+            feed(mut m, "toast_close")
+        },
+        "folder" | "folderset" => {
+            feed(mut m, "folder", "", "content://phone/tree/walls", [pair("name", "Walls")])
+            let id = m.app.data.repos[m.app.data.repos.len() - 1].id.clone()
+            let found: str = "{\"left\":3,\"images\":["
+            for f in [("night-hills", 1440u32, 1440u32), ("dune-dusk", 1600, 2400), ("ridge-dawn", 1440, 2560), ("mist-forest", 2400, 1600)] {
+                if !found.ends_with("[") { found.push(",") }
+                found.push("{\"url\":\"content://phone/tree/walls/${f.0}.jpg#1\",\"name\":\"${f.0}.jpg\",\"w\":${f.1},\"h\":${f.2},\"mime\":\"image/jpeg\"}")
+            }
+            feed(mut m, "folder_ok", id, "$found]}")
+            if name == "folderset" { feed(mut m, "go", "settings") }
+        },
+        "wiki" | "wikipage" => {
+            feed(mut m, "wiki_start")
+            feed(mut m, "wiki_find", "", "", [pair("wiki", "sea")])
+            feed(mut m, "http_ok", "wiki:${m.app.wiki.seq}", "{\"query\":{\"search\":[{\"title\":\"Sea\",\"snippet\":\"Quotations about the sea, the body of salt water\"},{\"title\":\"Ann Bell\",\"snippet\":\"Writer of letters from the harbour\"}]}}")
+            if name == "wikipage" {
+                feed(mut m, "wiki_open", "Sea")
+                feed(mut m, "http_ok", "wiki:${m.app.wiki.seq}", "{\"parse\":{\"title\":\"Sea\",\"pageid\":3,\"text\":\"<ul><li>The sea is never still, and never in a hurry.<ul><li>Sample source, chapter 1</li></ul></li><li>Every harbour keeps a list of departures.</li></ul>\",\"categories\":[]}}")
+            }
+        },
+        "classics" => {
+            feed(mut m, "go", "quotes")
+            feed(mut m, "quote_scope", "", "repo:classics")
+        },
+        "cut" => {
+            feed(mut m, "repo_add", "quotes", "", [pair("url", "@annbell@social.example")])
+            feed(mut m, "go", "settings")
+            let id = m.app.data.repos[m.app.data.repos.len() - 1].id.clone()
+            feed(mut m, "repo_cut", id)
+        },
+        "mastodon" | "mastodonset" => {
+            feed(mut m, "repo_add", "quotes", "", [pair("url", "@annbell@social.example")])
+            let id = m.app.data.repos[m.app.data.repos.len() - 1].id.clone()
+            feed(mut m, "http_ok", "posts:$id", "{\"id\":\"42\",\"display_name\":\"Ann Bell\"}")
+            feed(mut m, "http_ok", "posts:$id", "[{\"id\":\"9\",\"content\":\"<p>The sea is never still, and never in a hurry.</p>\",\"url\":\"https://social.example/@annbell/9\",\"account\":{\"display_name\":\"Ann Bell\"},\"tags\":[{\"name\":\"sea\"}]},{\"id\":\"8\",\"content\":\"<p>Every harbour keeps a list of departures.</p>\",\"url\":\"https://social.example/@annbell/8\",\"account\":{\"display_name\":\"Ann Bell\"}}]")
+            feed(mut m, "http_ok", "posts:$id", "[]")
+            if name == "mastodon" {
+                feed(mut m, "go", "quotes")
+                feed(mut m, "quote_scope", "", "repo:$id")
+            } else { feed(mut m, "go", "settings") }
+        },
+        "toast" => feed(mut m, "copy", "", "x"),
+        "error" => {
+            feed(mut m, "folder", "", "content://phone/tree/walls", [pair("name", "Walls")])
+            feed(mut m, "folder_err", m.app.data.repos[m.app.data.repos.len() - 1].id.clone(), "missing")
+        },
+        _ => {},
+    }
+    m.settle()
+}
+
+priv fn load(mut m: qw.native.Native, mut sh: ui.Window, path: str, key: str, w: u32, h: u32, fill: bool) needs { ui.WindowHost, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => {
+        m.no_picture(key)
+        return
+    } }
+    let st = qw.Studio {}
+    let (pw, ph) = st.tile(bytes, w, h, fill)
+    if pw == 0 { return }
+    m.picture(key, sh.upload_image(st.out, pw.to_u64(), ph.to_u64()), pw, ph)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 4 { return 2 }
+    let w = (std.num.parse_f64(args[0]) ?? 412.0).to_f32()
+    let h = (std.num.parse_f64(args[1]) ?? 892.0).to_f32()
+    provide { ui.WindowHost, qw.Clock.Fixed, qw.Entropy.Fixed } {
+        let m = qw.native.Native.new(qw.App.new())
+        m.size = ui.Size { w, h }
+        m.density = 2.0
+        m.edges = ui.android.Insets { left: 0.0, top: 32.0, right: 0.0, bottom: 20.0 }
+        scene(mut m, args[3], w, h, args.contains("dark"))
+        let sh = ui.Window.open(w, h, "QuoteWall", ui.tokens.Theme.Light, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 3 }
+        let _ = sh.font(ui.FACE_USER, "Noto Serif", 0)
+        load(mut m, mut sh, args[2], qw.native.PREVIEW, 1000, 1000, false)
+        for want in m.wants {
+            if want is .Picture { key, url, w: pw, h: ph, fill, .. } {
+                let parts = url.split("#")[0].split("/")
+                load(mut m, mut sh, "examples/wallpapers/${parts[parts.len() - 1]}", key, pw, ph, fill)
+            }
+            // The picture alone. Only a phone draws the text.
+            if want is .Drawing { key, src, w: pw, h: ph, .. } {
+                let parts = src.url.split("#")[0].split("/")
+                load(mut m, mut sh, "examples/wallpapers/${parts[parts.len() - 1]}", key, pw, ph, true)
+            }
+        }
+        let scene = ui.Scene.open<qw.native.Msg>(512, w, h)
+        for i in 1..4u64 {
+            scene.input(mut m, .Tick { now_ns: i * 500_000_000 })
+            let kind = scene.step_host(m, mut sh)
+            if !(kind is .Idle) { let _ = sh.present(mut scene, kind, false) }
+        }
+        sh.close()
+        0
+    }
+}

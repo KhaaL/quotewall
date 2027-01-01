@@ -1,0 +1,60 @@
+/// Where the source image lands on the output.
+namespace qw
+
+/// The visible source rectangle and the output rectangle it fills.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub sx: f64
+    pub sy: f64
+    pub sw: f64
+    pub sh: f64
+    pub dx: i64
+    pub dy: i64
+    pub dw: u32
+    pub dh: u32
+    /// Output pixels per source pixel. Above 1 the image is enlarged.
+    pub scale: f64
+}
+
+/// `src_w`/`src_h` are the full-size source, `w`/`h` the raster being drawn, and `full_w` the
+/// export width. `w / full_w` keeps `crop` identical in preview and export.
+pub fn place(s: Style, src_w: u32, src_h: u32, w: u32, h: u32, full_w: u32) -> Placement {
+    let iw = src_w.to_f64()
+    let ih = src_h.to_f64()
+    let ow = w.to_f64()
+    let oh = h.to_f64()
+    let sx = ow / iw
+    let sy = oh / ih
+    let base = match s.fit {
+        "fit" => std.f64.min(sx, sy),
+        "crop" => ow / full_w.to_f64(),
+        _ => std.f64.max(sx, sy),
+    }
+    let k = base * s.zoom
+    let tw = iw * k
+    let th = ih * k
+    // A negative offset hides image, a positive one leaves backdrop visible.
+    let left = (ow - tw) * s.pan_x
+    let top = (oh - th) * s.pan_y
+    let x0 = std.f64.max(left, 0.0)
+    let y0 = std.f64.max(top, 0.0)
+    let x1 = std.f64.min(left + tw, ow)
+    let y1 = std.f64.min(top + th, oh)
+    let dx = (x0 + 0.5).floor()
+    let dy = (y0 + 0.5).floor()
+    let dw = std.f64.max((x1 + 0.5).floor() - dx, 1.0)
+    let dh = std.f64.max((y1 + 0.5).floor() - dy, 1.0)
+    Placement {
+        sx: bound((x0 - left) / k, 0.0, iw), sy: bound((y0 - top) / k, 0.0, ih),
+        sw: bound((x1 - x0) / k, 1.0, iw), sh: bound((y1 - y0) / k, 1.0, ih),
+        dx: dx.to_i64(), dy: dy.to_i64(), dw: dw.to_u32(), dh: dh.to_u32(),
+        scale: k * full_w.to_f64() / ow,
+    }
+}
+
+/// Source width needed so an export is not enlarged.
+pub fn wanted_width(s: Style, src_w: u32, src_h: u32) -> u32 {
+    if s.fit == "crop" { return src_w }
+    let p = place(s, src_w, src_h, s.width, s.height, s.width)
+    std.f64.min((src_w.to_f64() * p.scale).ceil(), 16384.0).to_u32()
+}

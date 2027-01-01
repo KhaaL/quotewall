@@ -1,0 +1,330 @@
+/// Application state, the events that change it and the commands it asks the host to run.
+/// Network, storage and rendering take time and calls into Blood must not wait, so they
+/// are requested as `Cmd` values and answered by later events. Tests answer them in memory.
+namespace qw
+
+@derive(std.Json, Eq)
+pub struct Pair {
+    pub k: str = ""
+    pub v: str = ""
+}
+
+/// One event from the interface or the host. `act` names it; `core/app/update.blood` lists them.
+@derive(std.Json)
+pub struct Event {
+    pub act: str = ""
+    pub id: str = ""
+    pub value: str = ""
+    pub n: f64 = 0.0
+    pub fields: Vec<Pair> = []
+}
+
+pub fn Event.field(e: Event, key: str) -> str {
+    for p in e.fields { if p.k == key { return p.v.clone() } }
+    ""
+}
+
+/// Which bytes to compose: the offline copy of `id`, or `url`.
+@derive(std.Json, Eq)
+pub struct SourceRef {
+    pub id: str = ""
+    pub url: str = ""
+    pub offline: bool = false
+}
+
+@derive(std.Json, Eq)
+pub enum Cmd {
+    /// GET a JSON text. Answers `http_ok` or `http_err` with the same `id`.
+    Http { id: str, url: str, delay_ms: u32, timeout_ms: u32, max_bytes: u32 }
+    /// Abandons a request. No answer follows.
+    Cancel { id: str }
+    /// Stores documents in one transaction. Answers `save_err` on failure.
+    Save { key: str, value: str }
+    /// Fetches, checks and stores an image. Answers `dl_ok` with `w`, `h` and `mime`, or `dl_err`.
+    Download { id: str, url: str, max_bytes: u32 }
+    DropImages { ids: Vec<str> }
+    ClearCache { all: bool }
+    /// Draws the editor preview. Answers `rendered` or `render_err`.
+    Render { seq: u32, spec: str, src: SourceRef, w: u32, h: u32 }
+    /// `to` is `file`, `share` or one of `Host.targets`. Answers `export_stage`, then `export_ok`
+    /// with the destination that was used, or `export_err`.
+    Export { spec: str, src: SourceRef, format: str, quality: u32, name: str, credit: str, to: str }
+    SaveText { name: str, mime: str, text: str }
+    /// Opens the file picker. Answers `file_text` or `file_image`.
+    Pick { id: str, accept: str, image: bool }
+    /// Opens the folder picker. Answers `folder` with the address of the folder and its `name`.
+    PickFolder {}
+    /// Lists the images of a folder, the newest first. `known` holds the images already measured: the address
+    /// and `width height mime`. Answers `folder_ok` with a `FolderAnswer`, or `folder_err`.
+    ScanFolder { id: str, url: str, known: Vec<Pair> }
+    /// Gives up the access to a folder.
+    DropFolder { url: str }
+    CopyText { text: str }
+    Timer { id: str, ms: u32 }
+    /// `system`, `light` or `dark`.
+    Theme { name: str }
+    ScrollTop {}
+}
+
+@derive(Eq)
+pub enum Dialog {
+    None
+    Details { id: str, full: bool }
+    EditQuote { quote: Quote, error: str, use: bool }
+    NameCollection { id: str, name: str, error: str }
+    DropCollection { id: str }
+    Import { name: str, plan: Plan }
+    Restore { backup: Backup }
+    AddRepo { kind: RepoKind, url: str, error: str }
+    /// The file format of quote collections.
+    Schema {}
+    /// Images from this phone, a folder or web addresses.
+    AddImages { urls: str, error: str }
+    PickWallpaper {}
+    /// The saved wallpapers.
+    PickQuote { text: str }
+    /// The phrases that end a quote of the source `id`.
+    CutQuotes { id: str, text: str, error: str }
+    Confirm { act: str, id: str, title: str, body: str, verb: str }
+    Licenses {}
+    Exported { bytes: u64, name: str, credit: bool }
+    SetWallpaper {}
+}
+
+pub struct ImagesView {
+    /// The screen shows the saved and recent wallpapers in place of the images.
+    pub saved: bool = false
+    /// `all`, `favorites`, `single` (images added by themselves) or `repo:ID`.
+    pub source: str = "all"
+    pub query: str = ""
+    pub orient: str = "any"
+    pub items: Vec<Wallpaper> = []
+}
+
+pub struct QuotesView {
+    pub text: str = ""
+    /// `all`, `favorites`, `c:ID` (`c:` is Uncategorized), `repo:ID` or `wikiquote`.
+    pub scope: str = "all"
+    pub selecting: bool = false
+    pub selected: Vec<str> = []
+}
+
+pub struct Host {
+    pub share: bool = false
+    /// Screens this host can set a wallpaper on: `home`, `lock`, `both`. Empty when it can set none.
+    pub targets: Vec<str> = []
+    pub online: bool = true
+    pub screen_w: u32 = 0
+    pub screen_h: u32 = 0
+}
+
+/// A running drag of the text. Positions are those of `Style.x` and `Style.y`.
+@derive(Copy)
+pub struct Pull {
+    /// Where the finger has taken the text, without snapping.
+    pub x: f64
+    pub y: f64
+    pub from_x: f64
+    pub from_y: f64
+}
+
+pub struct Editor {
+    pub comp: Composition = Composition {}
+    pub tab: str = "text"
+    /// The preview covers the whole screen and is drawn with more pixels.
+    pub full: bool = false
+    pub lock_wallpaper: bool = false
+    pub lock_quote: bool = false
+    pub report: Report = Report {}
+    pub pull: Option<Pull> = .None
+    /// The lines the dragged text has snapped to, as fractions of the output.
+    pub guide_x: Option<f64> = .None
+    pub guide_y: Option<f64> = .None
+    pub error: str = ""
+    pub seq: u32 = 0
+    pub last: str = ""
+    pub filename: str = "quotewall"
+    /// The running export stage, empty when idle.
+    pub stage: str = ""
+}
+
+pub struct App {
+    pub loaded: bool = false
+    /// Events that came before `boot`.
+    pub early: Vec<Event> = []
+    /// The stored data comes from a newer app version, so nothing may be written.
+    pub read_only: bool = false
+    pub screen: str = "images"
+    pub rng: Rng = Rng { state: 1 }
+    pub settings: Settings = Settings {}
+    pub data: UserData = UserData {}
+    pub images: ImagesView = ImagesView {}
+    /// Folders being read.
+    pub scans: Vec<Scan> = []
+    pub quotes: QuotesView = QuotesView {}
+    pub wiki: WikiView = WikiView {}
+    /// The quotes that come with the app, as the host delivered them.
+    pub included: Vec<Repo> = []
+    /// Mastodon sources being fetched.
+    pub gathers: Vec<Gather> = []
+    pub editor: Editor = Editor {}
+    pub recents: Vec<Composition> = []
+    pub dialog: Dialog = .None
+    pub toast: str = ""
+    pub toast_seq: u32 = 0
+    pub host: Host = Host {}
+    pub cmds: Vec<Cmd> = []
+}
+
+/// Stored document format. Raise it with a branch in `migrate`.
+pub const STORE_VERSION: u64 = 2
+pub const MAX_RECENTS: u64 = 12
+
+@derive(std.Json)
+struct EditorDoc {
+    comp: Composition = Composition {}
+    lock_wallpaper: bool = false
+    lock_quote: bool = false
+}
+
+pub fn App.say(mut a: App, text: str) {
+    a.toast = text.clone()
+    a.toast_seq += 1
+    a.cmds.push(.Timer { id: "toast:${a.toast_seq}", ms: 5000 })
+}
+
+pub fn App.save(mut a: App, key: str) {
+    if a.read_only { return }
+    let value = match key {
+        "settings" => std.json.encode(a.settings),
+        "book" => std.json.encode(a.data.book),
+        "library" => std.json.encode(a.data.library),
+        "repos" => std.json.encode(a.stored_repos()),
+        "saved" => std.json.encode(a.data.saved),
+        "recents" => std.json.encode(a.recents),
+        _ => std.json.encode(EditorDoc { comp: a.editor.comp.clone(), lock_wallpaper: a.editor.lock_wallpaper, lock_quote: a.editor.lock_quote }),
+    }
+    // Only the newest value of a key matters within one event.
+    a.cmds.retain { c => match c { .Save { key: k, .. } => k != key, _ => true } }
+    a.cmds.push(.Save { key: key.clone(), value })
+}
+
+/// Rewrites a stored document from version `from` to `STORE_VERSION`. Version 2 has the same
+/// documents as version 1. `App.renew` replaces old defaults.
+pub fn migrate(from: u64, key: str, move body: str) -> str { body }
+
+/// Decodes one stored document. A damaged one is set aside under `damaged:KEY`, never dropped.
+priv fn load<T: std.Json>(mut a: App, docs: Vec<Pair>, from: u64, key: str, move fallback: T) -> T {
+    for d in docs {
+        if d.k == key {
+            match (try std.json.decode<T>(migrate(from, key, d.v.clone()))) {
+                .Ok(v) => { return v },
+                .Err(_) => {
+                    a.cmds.push(.Save { key: "damaged:$key", value: d.v.clone() })
+                    a.say("Some saved data ($key) could not be read. A copy was kept.")
+                },
+            }
+        }
+    }
+    fallback
+}
+
+/// Restores state from the stored documents in `e.fields`.
+pub fn App.boot(mut a: App, e: Event) {
+    let from = std.num.parse_u64(e.field("schema")) ?? 0
+    if from > STORE_VERSION {
+        a.read_only = true
+    } else if from < STORE_VERSION {
+        a.cmds.push(.Save { key: "schema", value: "$STORE_VERSION" })
+    }
+    a.host.share = e.field("share") == "true"
+    a.host.targets = [t.clone() for t in e.field("targets").split(",") if t == "home" || t == "lock" || t == "both"]
+    a.host.online = e.field("online") != "false"
+    a.host.screen_w = (std.num.parse_u64(e.field("screen_w")) ?? 0).to_u32()
+    a.host.screen_h = (std.num.parse_u64(e.field("screen_h")) ?? 0).to_u32()
+    let docs = e.fields.clone()
+    let s: Settings = load(mut a, docs, from, "settings", Settings {})
+    a.settings = s.normalized()
+    // Versions 0.3.0 to 0.9.0 stored the user's Openverse key here.
+    for d in docs { if d.k == "keys" && d.v != "{}" && !a.read_only { a.cmds.push(.Save { key: "keys", value: "{}" }) } }
+    a.data.book = load(mut a, docs, from, "book", Book {})
+    a.data.library = load(mut a, docs, from, "library", Library {})
+    a.data.repos = load(mut a, docs, from, "repos", [])
+    a.data.saved = load(mut a, docs, from, "saved", [])
+    a.recents = load(mut a, docs, from, "recents", [])
+    let first = EditorDoc { comp: a.fresh_composition() }
+    let ed: EditorDoc = load(mut a, docs, from, "editor", move first)
+    a.editor.comp = ed.comp.clone()
+    a.editor.comp.style = ed.comp.style.normalized(a.settings.max_megapixels)
+    a.editor.comp.backdrop = ed.comp.backdrop.normalized()
+    a.editor.lock_wallpaper = ed.lock_wallpaper
+    a.editor.lock_quote = ed.lock_quote
+    // A download cut off by closing the app starts over.
+    for f in mut a.data.library.items { if f.copy == .Downloading { f.copy = .Pending } }
+    a.loaded = true
+    a.included = read_included_sources(e)
+    a.add_included()
+    if from < STORE_VERSION { a.renew() }
+    a.cmds.push(.Theme { name: a.settings.theme.clone() })
+    a.list_images()
+    for r in a.data.repos.clone() { if r.enabled && r.is_folder() { a.scan(r.id, false) } }
+    a.pump()
+}
+
+/// Once, on a new phone or after an update from before 0.14.0: random picks get sources that hold something, and the
+/// old standard size gives way to the size of this screen.
+priv fn App.renew(mut a: App) {
+    if a.settings.random_wallpaper == "favorites" && a.data.library.items.is_empty() { a.settings.random_wallpaper = "all" }
+    if a.settings.random_quote == "mine" && a.data.book.quotes.is_empty() {
+        if a.data.repos.find_index({ r => r.kind == .Quotes && r.is_included() && r.enabled }) is .Some(i) { a.settings.random_quote = "repo:${a.data.repos[i].id}" }
+    }
+    a.save("settings")
+    let st = a.editor.comp.style.clone()
+    if st.width == 1080 && st.height == 2400 {
+        let new = a.fresh_composition().style
+        a.editor.comp.style.width = new.width
+        a.editor.comp.style.height = new.height
+        a.save("editor")
+    }
+}
+
+/// A new composition in the size of this screen.
+pub fn App.fresh_composition(a: App) -> Composition {
+    let c = Composition {}
+    if dimensions_ok(a.host.screen_w, a.host.screen_h, a.settings.max_megapixels) {
+        c.style.width = a.host.screen_w
+        c.style.height = a.host.screen_h
+    }
+    c
+}
+
+/// A wallpaper known to the app, wherever it came from.
+pub fn App.wallpaper(a: App, id: str) -> Option<Wallpaper> {
+    if a.data.library.find(id) is .Some(i) { return .Some(a.data.library.items[i].wallpaper.clone()) }
+    for w in a.images.items { if w.id == id { return .Some(w.clone()) } }
+    for r in a.data.repos { for w in r.wallpapers { if w.id == id { return .Some(w.clone()) } } }
+    if a.editor.comp.wallpaper is .Some(w) { if w.id == id { return .Some(w.clone()) } }
+    for c in a.recents { if c.wallpaper is .Some(w) { if w.id == id { return .Some(w.clone()) } } }
+    .None
+}
+
+pub fn App.quote(a: App, id: str) -> Option<Quote> {
+    if a.data.book.find(id) is .Some(i) { return .Some(a.data.book.quotes[i].clone()) }
+    for r in a.data.repos { for q in r.quotes { if q.id == id { return .Some(q.clone()) } } }
+    for q in a.wiki.quotes { if q.id == id { return .Some(q.clone()) } }
+    .None
+}
+
+/// What an empty source has to say in the quote list.
+pub fn App.repo_status(a: App, id: str) -> str {
+    let .Some(i) = a.repo(id) else { return "" }
+    if a.gathering(id) { return "Loading" }
+    a.data.repos[i].error.clone()
+}
+
+pub fn App.repo(a: App, id: str) -> Option<u64> { a.data.repos.find_index({ r => r.id == id }) }
+
+pub fn App.is_offline(a: App, id: str) -> bool {
+    if a.data.library.find(id) is .Some(i) { return a.data.library.items[i].copy == .Offline }
+    false
+}

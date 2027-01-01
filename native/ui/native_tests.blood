@@ -1,0 +1,549 @@
+/// The interface without a phone: events go in, the scene is laid out with approximate text.
+namespace qw.native
+
+fn feed(mut m: Native, act: str, id: str = "", value: str = "", fields: Vec<qw.Pair> = []) {
+    m.queue.push(qw.Event { act: act.clone(), id: id.clone(), value: value.clone(), fields: fields.clone() })
+    provide { qw.Clock.Fixed } { m.run() }
+}
+
+fn list(n: u64) -> str {
+    let out: str = "{\"schemaVersion\":1,\"name\":\"List\",\"wallpapers\":["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":\"$i\",\"title\":\"P$i\",\"url\":\"$i.jpg\",\"thumbnail\":\"t$i.jpg\",\"width\":4000,\"height\":6000,\"license\":\"CC BY 4.0\",\"author\":\"Ann\"}")
+    }
+    out.push("]}")
+    out
+}
+
+/// A started app with two quotes and an image list of `n` images.
+fn ready(n: u64) -> Native {
+    let m = Native.new(provide { qw.Entropy.Fixed } { qw.App.new() })
+    m.size = ui.Size { w: 412.0, h: 892.0 }
+    feed(mut m, "boot", "", "", [qw.Pair { k: "schema", v: "1" }, qw.Pair { k: "online", v: "true" }, qw.Pair { k: "targets", v: "home,lock,both" }, qw.Pair { k: "screen_w", v: "1080" }, qw.Pair { k: "screen_h", v: "2400" }])
+    for t in ["First", "Second"] { feed(mut m, "quote_save", "", "", [qw.Pair { k: "text", v: t.clone() }]) }
+    if n > 0 {
+        feed(mut m, "repo_add", "wallpapers", "", [qw.Pair { k: "url", v: "https://x.org/list.json" }])
+        feed(mut m, "http_ok", "repo:${m.app.data.repos[0].id}", list(n))
+    }
+    m
+}
+
+struct Desk {
+    m: Native
+    scene: ui.Scene<Msg>
+    shell: ui.FakeShell
+}
+
+fn desk(move m: Native) -> Desk {
+    let d = Desk { scene: ui.Scene.open<Msg>(512, m.size.w, m.size.h), m: move m, shell: ui.FakeShell {} }
+    d.draw()
+    d
+}
+
+fn Desk.draw(mut d: Desk) {
+    d.scene.invalidate()
+    let _ = d.scene.step(d.m, mut d.shell, ui.OutlineText {})
+}
+
+fn Desk.input(mut d: Desk, ev: ui.Input) {
+    d.scene.input(mut d.m, ev)
+    provide { qw.Clock.Fixed } { d.m.run() }
+    d.draw()
+}
+
+test "every screen, tab and dialog draws at phone, small and tablet size" {
+    for size in [ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let m = ready(6)
+        m.size = size
+        let first = m.app.images.items[0].id.clone()
+        feed(mut m, "favorite", first)
+        feed(mut m, "compose", first)
+        let d = desk(move m)
+        for place in PLACES {
+            feed(mut d.m, "go", place.0)
+            d.draw()
+            assert d.scene.rect_of(ui.key("root").child("frame").child("places").child(place.0)).is_some()
+        }
+        feed(mut d.m, "go", "create")
+        for t in ["pick", "text", "image", "export"] {
+            feed(mut d.m, "tab", t)
+            d.draw()
+            let .Some(r) = d.scene.rect_of(grab_id()) else { assert false; return }
+            assert r.w > 60.0 && r.x >= 0.0 && r.x + r.w <= size.w + 0.5
+        }
+        for act in ["pick_wallpaper", "pick_quote", "quote_new", "images_new", "licenses"] {
+            feed(mut d.m, act)
+            assert d.m.app.dialog != .None
+            d.draw()
+            let .Some(r) = d.scene.rect_of(sheet_scroll()) else { assert false; return }
+            assert r.y > 0.0 && r.y + r.h <= size.h + 0.5
+            feed(mut d.m, "close")
+        }
+    }
+}
+
+test "Wikiquote, the file format and the source dialogs draw and can be pressed" {
+    let m = ready(3)
+    feed(mut m, "wiki_start")
+    feed(mut m, "wiki_find", "", "", [qw.Pair { k: "wiki", v: "sea" }])
+    feed(mut m, "http_ok", "wiki:${m.app.wiki.seq}", "{\"query\":{\"search\":[{\"title\":\"Sea\",\"snippet\":\"Water\"}]}}")
+    let d = desk(move m)
+    let main = page_scroll().child("body")
+    assert d.scene.rect_of(main.child("hit.0")).is_some()
+    feed(mut d.m, "wiki_open", "Sea")
+    feed(mut d.m, "http_ok", "wiki:${d.m.app.wiki.seq}", "{\"parse\":{\"title\":\"Sea\",\"pageid\":3,\"text\":\"<ul><li>The sea is never still.</li></ul>\",\"categories\":[]}}")
+    d.draw()
+    assert d.scene.rect_of(main.child("quote.wiki:3:0")).is_some()
+    assert d.m.can_back()
+    d.m.back()
+    provide { qw.Clock.Fixed } { d.m.run() }
+    assert d.m.app.screen == "quotes" && d.m.app.wiki.page.is_empty()
+    for act in ["schema", "images_new", "repo_new"] {
+        feed(mut d.m, act, "quotes")
+        assert d.m.app.dialog != .None
+        d.draw()
+        assert d.scene.rect_of(sheet_scroll()).is_some()
+        feed(mut d.m, "close")
+    }
+}
+
+test "only rows near the screen are drawn and loaded" {
+    let m = ready(40)
+    assert m.app.images.items.len() == 40
+    assert m.pics.len() < 20
+    let before = m.pics.len()
+    let g = m.grid()
+    assert m.looked(-g.row * 10.0, 892.0)
+    m.settle()
+    assert m.find_pic("t:${m.app.images.items[20].id}").is_some()
+    assert m.pics.len() > before
+    assert !m.looked(-g.row * 10.0, 892.0)
+}
+
+test "old pictures leave the graphics card when the budget is spent" {
+    let m = ready(40)
+    let rows = m.grid().row
+    for page in 0..12u64 {
+        let _ = m.looked(-rows * page.to_f32(), 892.0)
+        m.settle()
+        for w in std.mem.take(mut m.wants) { if w is .Picture { key, .. } { m.picture(key, ui.ImageId { raw: 7 }, 300, 420) } }
+    }
+    m.settle()
+    let total: u64 = 0
+    for p in m.pics { total += p.bytes }
+    assert total <= TILE_BUDGET
+    assert !m.freed.is_empty()
+}
+
+test "a picture that failed is asked for again when it returns" {
+    let m = ready(40)
+    let id = m.app.images.items[0].id.clone()
+    m.wants = []
+    m.no_picture("t:$id")
+    let _ = m.looked(-m.grid().row * 12.0, 892.0)
+    m.settle()
+    m.wants = []
+    let _ = m.looked(0.0, 892.0)
+    m.settle()
+    assert m.wants.find_index({ w => w is .Picture { id: got, .. } && got == id }).is_some()
+}
+
+test "Back closes a menu, then a dialog, then the place" {
+    let m = ready(3)
+    feed(mut m, "go", "quotes")
+    feed(mut m, "quote_new")
+    m.menu = .List { title: "T", act: "put", id: "collection", cur: "", items: [] }
+    for want in ["dialog", "quotes", "images"] {
+        assert m.can_back()
+        m.back()
+        provide { qw.Clock.Fixed } { m.run() }
+        assert m.menu is .None
+        match want {
+            "dialog" => { assert m.app.dialog != .None },
+            "quotes" => { assert m.app.dialog == .None && m.app.screen == "quotes" },
+            _ => { assert m.app.screen == "images" },
+        }
+    }
+    assert !m.can_back()
+}
+
+test "dragging in the preview moves the quote" {
+    let m = ready(3)
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    feed(mut m, "quote_use", m.app.data.book.quotes[0].id.clone())
+    // The painter reports the text box. Without it there is no room to move in.
+    m.app.editor.report.aw = 1.0
+    m.app.editor.report.ah = 1.0
+    m.app.editor.report.bw = 0.5
+    m.app.editor.report.bh = 0.1
+    let d = desk(move m)
+    let .Some(r) = d.scene.rect_of(grab_id()) else { assert false; return }
+    let y0 = d.m.app.editor.comp.style.y
+    let x = r.x + r.w / 2.0
+    d.input(.Down { x, y: r.y + r.h / 2.0 })
+    d.input(.Move { x, y: r.y + r.h / 2.0 + 20.0 })
+    d.input(.Move { x, y: r.y + r.h * 0.75 })
+    d.input(.Up { x, y: r.y + r.h * 0.75 })
+    let y1 = d.m.app.editor.comp.style.y
+    assert y1 > y0 + 0.1 && y1 < y0 + 0.4
+}
+
+test "a tap on the preview fills the screen, and the next tap or Back returns" {
+    for size in [ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let m = ready(3)
+        m.size = size
+        feed(mut m, "compose", m.app.images.items[0].id.clone())
+        feed(mut m, "quote_use", m.app.data.book.quotes[0].id.clone())
+        m.app.editor.report.aw = 1.0
+        m.app.editor.report.ah = 1.0
+        let style = m.app.editor.comp.style.clone()
+        let d = desk(move m)
+        let .Some(r) = d.scene.rect_of(grab_id()) else { assert false; return }
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        // A finger never lies quite still.
+        d.input(.Down { x, y })
+        d.input(.Move { x: x + 3.0, y: y - 4.0 })
+        assert !d.m.full()
+        d.input(.Up { x: x + 3.0, y: y - 4.0 })
+        assert d.m.full() && d.m.can_back() && d.m.app.editor.comp.style == style
+        assert d.m.wants.contains(.Bars { dark: true })
+        let .Some(f) = d.scene.rect_of(ui.key("root").child("full")) else { assert false; return }
+        assert f.x == 0.0 && f.y == 0.0 && f.w == size.w && f.h == size.h
+        d.m.wants.clear()
+        // The place of the "Images" button closes the preview like any other.
+        d.input(.Down { x: 20.0, y: size.h - 20.0 })
+        d.input(.Up { x: 20.0, y: size.h - 20.0 })
+        assert !d.m.full() && d.m.app.screen == "create"
+        assert d.m.wants.contains(.Bars { dark: false })
+        assert d.scene.rect_of(ui.key("root").child("full")).is_none()
+        feed(mut d.m, "preview_open")
+        d.m.back()
+        provide { qw.Clock.Fixed } { d.m.run() }
+        assert !d.m.full() && d.m.app.screen == "create"
+        // Android can take a touch away, for example for its Back gesture.
+        d.draw()
+        d.input(.Down { x, y })
+        d.input(.Cancel)
+        assert !d.m.full()
+    }
+}
+
+test "a message on screen leaves the page usable" {
+    let m = ready(3)
+    feed(mut m, "go", "quotes")
+    m.app.toast = "Saved"
+    let d = desk(move m)
+    let .Some(r) = d.scene.rect_of(ui.key("root").child("frame").child("places").child("settings")) else { assert false; return }
+    d.input(.Down { x: r.x + 20.0, y: r.y + 20.0 })
+    d.input(.Up { x: r.x + 20.0, y: r.y + 20.0 })
+    assert d.m.app.screen == "settings"
+}
+
+test "typing filters at once and a cleared search empties the field" {
+    let m = ready(3)
+    feed(mut m, "go", "quotes")
+    let i = m.fields.find_index({ f => f.name == "quotes" }) ?? 99
+    assert i == 0
+    m.fields[0].edit.set("First", 5, 5)
+    m.edited(0)
+    provide { qw.Clock.Fixed } { m.run() }
+    assert m.app.quotes.text == "First"
+    let revision = m.fields[0].edit.revision
+    feed(mut m, "quote_find", "", "")
+    assert m.text("quotes") == "" && m.fields[0].edit.revision > revision
+}
+
+test "a dialog's fields start over for another quote" {
+    let m = ready(3)
+    feed(mut m, "quote_edit", m.app.data.book.quotes[0].id.clone())
+    let a = m.text("text")
+    feed(mut m, "close")
+    feed(mut m, "quote_edit", m.app.data.book.quotes[1].id.clone())
+    assert m.text("text") != a && !m.text("text").is_empty()
+}
+
+test "the ready-made gradients fit the screen, and a press chooses one" {
+    for size in [ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let m = ready(1)
+        m.size = size
+        feed(mut m, "go", "create")
+        feed(mut m, "pick_wallpaper")
+        feed(mut m, "gradient")
+        assert m.app.dialog == .None
+        let d = desk(move m)
+        let body = ui.key("root").child("frame").child("studio").child("tools").child("panel").child("body")
+        for i in 0..qw.FADES.len() {
+            let .Some(r) = d.scene.rect_of(body.child("fades.${i / 6}").child(qw.FADES[i].id)) else { assert false; return }
+            assert r.w >= 40.0 && r.h >= 44.0 && r.x >= 0.0 && r.x + r.w <= size.w + 0.5
+        }
+        if size.h < 600.0 { continue }
+        let .Some(r) = d.scene.rect_of(body.child("fades.0").child("ocean")) else { assert false; return }
+        d.input(.Down { x: r.x + 20.0, y: r.y + 20.0 })
+        d.input(.Up { x: r.x + 20.0, y: r.y + 20.0 })
+        assert d.m.app.editor.comp.backdrop.from == "#0b2b40"
+    }
+}
+
+test "the theme follows the phone until the user picks one" {
+    let m = ready(1)
+    m.night = true
+    m.settle()
+    assert m.look.dark
+    feed(mut m, "theme", "", "light")
+    assert !m.look.dark
+}
+
+test "a picture has a second address, and a failure says why" {
+    let m = ready(1)
+    let w = qw.Wallpaper { id: "x:1", provider: "repo:x", thumb: "https://a.org/t", preview: "https://b.org/o" }
+    assert m.shot(w, false).alt == "https://b.org/o" && m.shot(w, true).alt == "https://a.org/t"
+    w.thumb = w.preview.clone()
+    assert m.shot(w, false).alt.is_empty()
+    m.pics.push(Pic { key: "k", image: ui.ImageId.none(), w: 0.0, h: 0.0, bytes: 0, state: .Loading, used: 0 })
+    m.no_picture("k", "error 406")
+    assert picture_problem(m.pics[m.pics.len() - 1].why) == "No picture: error 406"
+}
+
+test "an empty app offers Add images, and typed addresses reach the core" {
+    let d = desk(ready(0))
+    let body = page_scroll().child("body")
+    assert d.scene.rect_of(body.child("empty")).is_some() && d.scene.rect_of(body.child("grid")).is_none()
+    feed(mut d.m, "images_new")
+    let i = d.m.fields.find_index({ f => f.name == "urls" }) ?? 99
+    d.m.fields[i].edit.set("https://x.org/a.jpg\nhttps://x.org/b.jpg", 0, 0)
+    d.draw()
+    let .Some(r) = d.scene.rect_of(sheet_scroll().child("body").child("finish").child("go")) else { assert false; return }
+    d.m.wants = []
+    d.input(.Down { x: r.x + 20.0, y: r.y + 20.0 })
+    d.input(.Up { x: r.x + 20.0, y: r.y + 20.0 })
+    assert d.m.app.dialog == .None && d.m.app.images.items.len() == 2
+    // The tiles wait for the stored copies.
+    assert d.m.wants.find_index({ w => w is .Picture { .. } }).is_none()
+    let id = d.m.app.images.items[0].id.clone()
+    feed(mut d.m, "dl_ok", id, "", [qw.Pair { k: "w", v: "300" }, qw.Pair { k: "h", v: "400" }])
+    assert d.m.wants.find_index({ w => w is .Picture { id: got, offline, .. } && got == id && offline }).is_some()
+}
+
+test "a folder that is being read, and one that failed, say so" {
+    let m = ready(0)
+    feed(mut m, "folder", "", "content://x/tree/d", [qw.Pair { k: "name", v: "Walls" }])
+    let id = m.app.data.repos[0].id.clone()
+    let d = desk(move m)
+    let body = page_scroll().child("body")
+    assert d.scene.rect_of(body.child("waiting")).is_some()
+    feed(mut d.m, "folder_err", id, "missing")
+    d.draw()
+    assert d.scene.rect_of(body.child("waiting")).is_none() && d.scene.rect_of(body.child("error.$id")).is_some()
+}
+
+test "favorites name a download only while it runs or after it failed" {
+    assert !qw.LocalCopy.Remote.needs_notice() && !qw.LocalCopy.Offline.needs_notice()
+    assert qw.LocalCopy.Downloading.needs_notice() && qw.LocalCopy.Failed.needs_notice()
+}
+
+test "the pages say Loading until the stored data is here" {
+    let m = Native.new(provide { qw.Entropy.Fixed } { qw.App.new() })
+    m.size = ui.Size { w: 412.0, h: 892.0 }
+    let d = desk(move m)
+    let body = page_scroll().child("body")
+    assert d.scene.rect_of(body.child("waiting")).is_some() && d.scene.rect_of(body.child("empty")).is_none()
+    feed(mut d.m, "boot", "", "", [qw.Pair { k: "schema", v: "1" }])
+    d.draw()
+    assert d.scene.rect_of(body.child("waiting")).is_none() && d.scene.rect_of(body.child("empty")).is_some()
+}
+
+test "image details name the state of a copy only when it needs attention" {
+    let m = ready(3)
+    let id = m.app.images.items[0].id.clone()
+    feed(mut m, "favorite", id)
+    let d = desk(move m)
+    let note = sheet_scroll().child("body").child("copy")
+    for x in [(qw.LocalCopy.Remote, false), (.Offline, false), (.Pending, true), (.Failed, true)] {
+        d.m.app.data.library.items[0].copy = x.0
+        feed(mut d.m, "details", id)
+        d.draw()
+        assert d.scene.rect_of(note).is_some() == x.1
+    }
+}
+
+test "an enlarged image shows a small sign, and a tap explains it" {
+    for size in [ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        for shape in ["1080x2400", "3840x1080"] {
+            let m = ready(3)
+            m.size = size
+            feed(mut m, "compose", m.app.images.items[0].id.clone())
+            feed(mut m, "size", "", shape)
+            m.app.editor.report.scale = 1.0
+            let d = desk(move m)
+            let sign = ui.key("root").child("frame").child("studio").child("stage").child("row").child("soft")
+            assert d.scene.rect_of(sign).is_none()
+            d.m.app.editor.report.scale = 1.5
+            d.draw()
+            let .Some(s) = d.scene.rect_of(sign) else { assert false; return }
+            let .Some(p) = d.scene.rect_of(grab_id()) else { assert false; return }
+            assert s.x >= p.x + p.w - 0.5 && s.x + s.w <= size.w && p.x >= 0.0 && s.w >= 44.0
+            assert !d.m.app.toast.contains("enlarged")
+            d.input(.Down { x: s.x + 22.0, y: s.y + 22.0 })
+            d.input(.Up { x: s.x + 22.0, y: s.y + 22.0 })
+            assert d.m.app.toast.contains("enlarged to 150%") && !d.m.full()
+        }
+    }
+}
+
+test "the wallpaper button is on screen on every tab, except above the keyboard" {
+    for size in [ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let m = ready(3)
+        m.size = size
+        feed(mut m, "compose", m.app.images.items[0].id.clone())
+        let d = desk(move m)
+        let tools = ui.key("root").child("frame").child("studio").child("tools")
+        for t in ["pick", "text", "image", "export"] {
+            feed(mut d.m, "tab", t)
+            d.draw()
+            let .Some(r) = d.scene.rect_of(tools.child("finish").child("pair").child("go")) else { assert false; return }
+            let .Some(p) = d.scene.rect_of(tools.child("panel")) else { assert false; return }
+            assert r.y + r.h <= size.h - 54.0 && r.w > 180.0 && p.h > 90.0 && p.y + p.h <= r.y + 0.5
+            d.m.app.toast = "A message"
+            d.draw()
+            let .Some(n) = d.scene.rect_of(ui.key("root").child("toasts").child("toast")) else { assert false; return }
+            assert n.y + n.h <= r.y
+        }
+        d.m.edges = ui.android.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 300.0 }
+        d.draw()
+        assert d.scene.rect_of(tools.child("finish")).is_none()
+    }
+}
+
+test "the text settings offer only what the font has" {
+    let m = ready(1)
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    feed(mut m, "tab", "text")
+    let d = desk(move m)
+    let body = ui.key("root").child("frame").child("studio").child("tools").child("panel").child("body")
+    let seen: Vec<bool> = []
+    for f in ["Lora", "Caveat", "Special Elite"] {
+        feed(mut d.m, "style", "text.family", f)
+        d.draw()
+        seen.push(d.scene.rect_of(body.child("text.italic")).is_some())
+        seen.push(d.scene.rect_of(body.child("text.pair").child("weight")).is_some())
+    }
+    assert seen == [true, true, false, true, false, false]
+    assert [c.label.clone() for c in weights(qw.font_family("Caveat"))] == ["Regular", "Medium", "Semibold", "Bold"]
+}
+
+test "saved wallpapers are drawn, open on a tap, and load only near the screen" {
+    for size in [ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let m = ready(3)
+        m.size = size
+        feed(mut m, "compose", m.app.images.items[0].id.clone())
+        for i in 0..60u64 {
+            feed(mut m, "style", "x", "$i")
+            feed(mut m, "keep")
+        }
+        assert m.app.data.saved.len() == 60
+        let _ = m.looked(0.0, size.h)
+        m.wants = []
+        feed(mut m, "saved")
+        let d = desk(move m)
+        let id = d.m.app.data.saved[0].id.clone()
+        let bytes: u64 = 0
+        let drawn: u64 = 0
+        for w in d.m.wants { if w is .Drawing { w: pw, h: ph, .. } { if pw > 60 && ph > pw {
+            drawn += 1
+            bytes += pw.to_u64() * ph.to_u64() * 4
+        } } }
+        assert drawn > 0 && drawn < 40 && bytes <= TILE_BUDGET
+        let tile = page_scroll().child("body").child("grid").child("saved.0").child(id)
+        let .Some(r) = d.scene.rect_of(tile) else { assert false; return }
+        assert r.x >= 0.0 && r.x + r.w <= size.w && d.scene.rect_of(tile.child("corner").child("disc").child("delete")).is_some()
+        d.input(.Down { x: r.x + 20.0, y: r.y + 100.0 })
+        d.input(.Up { x: r.x + 20.0, y: r.y + 100.0 })
+        assert d.m.app.screen == "create" && d.m.app.editor.comp.style.x == 0.59
+    }
+}
+
+test "recent wallpapers follow the saved ones, with a drawing and without a delete button" {
+    let m = ready(3)
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    feed(mut m, "keep")
+    feed(mut m, "style", "x", "80")
+    feed(mut m, "saved_open", m.app.data.saved[0].id.clone())
+    assert m.app.recents.len() == 1
+    m.wants = []
+    feed(mut m, "saved")
+    let d = desk(move m)
+    let keys: Vec<str> = []
+    for w in d.m.wants { if w is .Drawing { key, .. } { keys.push(key[..2].clone()) } }
+    assert keys == ["s:", "r:"]
+    // Scrolled past all rows, the recent ones stay declared.
+    let _ = d.m.looked(-9000.0, 892.0)
+    d.draw()
+    let _ = d.m.looked(0.0, 892.0)
+    d.draw()
+    let tile = page_scroll().child("body").child("grid").child("recent.0").child("0")
+    assert d.scene.rect_of(tile.child("corner")).is_none()
+    let .Some(r) = d.scene.rect_of(tile) else { assert false; return }
+    d.input(.Down { x: r.x + 20.0, y: r.y + 20.0 })
+    d.input(.Up { x: r.x + 20.0, y: r.y + 20.0 })
+    assert d.m.app.screen == "create" && d.m.app.editor.comp.style.x == 0.8
+}
+
+test "Back leaves the saved wallpapers, and the page is not empty without any" {
+    let m = ready(1)
+    feed(mut m, "saved")
+    assert m.can_back()
+    let d = desk(move m)
+    assert d.scene.rect_of(page_scroll().child("body").child("row").child("saved")).is_some()
+    d.m.back()
+    provide { qw.Clock.Fixed } { d.m.run() }
+    assert !d.m.app.images.saved && !d.m.can_back()
+}
+
+test "a drag through the middle snaps there, and the line goes when the finger lifts" {
+    let m = ready(3)
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    feed(mut m, "quote_use", m.app.data.book.quotes[0].id.clone())
+    m.app.editor.report.bw = 0.5
+    m.app.editor.report.bh = 0.1
+    m.app.editor.comp.style.y = 0.3
+    let d = desk(move m)
+    let .Some(r) = d.scene.rect_of(grab_id()) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    d.input(.Down { x, y: r.y + r.h * 0.3 })
+    d.input(.Move { x, y: r.y + r.h * 0.35 })
+    // 0.18 of the preview takes the box from 0.3 to 0.5 of its room. The finger stops 3 points past it.
+    d.input(.Move { x: x + 2.0, y: r.y + r.h * 0.53 + 3.0 })
+    assert d.m.dragging && d.m.app.editor.comp.style.y == 0.5 && d.m.app.editor.guide_y.is_some()
+    assert d.m.app.editor.comp.style.x == 0.5 && d.m.app.editor.guide_x.is_some()
+    d.input(.Up { x: x + 2.0, y: r.y + r.h * 0.53 + 3.0 })
+    assert !d.m.dragging && d.m.app.editor.guide_y.is_none() && d.m.app.editor.comp.style.y == 0.5
+}
+
+test "four tabs share one row, and position and size open under Text and Export" {
+    for size in [ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 412.0, h: 892.0 }] {
+        let m = ready(1)
+        m.size = size
+        feed(mut m, "compose", m.app.images.items[0].id.clone())
+        let d = desk(move m)
+        let tools = ui.key("root").child("frame").child("studio").child("tools")
+        let body = tools.child("panel").child("body")
+        let edge: f32 = 0.0
+        let line: f32 = -1.0
+        for t in ["pick", "text", "image", "export"] {
+            let .Some(r) = d.scene.rect_of(tools.child("tabs").child("row").child(t)) else { assert false; return }
+            assert r.x >= edge && (line < 0.0 || r.y == line) && r.w >= 44.0 && r.h >= 44.0
+            edge = r.x + r.w
+            line = r.y
+        }
+        assert edge <= size.w
+        for p in [("text", "place", "nine"), ("export", "size", "f-w")] {
+            feed(mut d.m, "tab", p.0)
+            d.draw()
+            assert d.scene.rect_of(body.child(p.2)).is_none()
+            d.m.unfolded = [p.1.clone()]
+            d.draw()
+            assert d.scene.rect_of(body.child(p.2)).is_some()
+        }
+    }
+}

@@ -1,0 +1,46 @@
+/// Short texts about the state, shared by every interface.
+namespace qw
+
+pub const CUT_NOTE: str = "A quote ends where one of these phrases begins. Put a semicolon between phrases. Leave the field empty to keep the whole text."
+
+pub fn title_of(c: Composition) -> str { if c.wallpaper is .Some(w) { w.title.clone() } else { "No image" } }
+
+/// What the preview shows, for screen readers.
+pub fn describe(c: Composition) -> str {
+    let back: str = if c.backdrop.kind == "image" { title_of(c) } else { "a ${c.backdrop.kind} background" }
+    if c.quote.is_empty() { "Preview: $back" } else { "Preview: $back with the quote ${c.quote}" }
+}
+
+pub fn provider_name(a: App, id: str) -> str {
+    match id {
+        "commons" => "Wikimedia Commons",
+        "nasa" => "NASA Image and Video Library",
+        "openverse" => "Openverse",
+        "local" => "This device",
+        "web" => "Web addresses",
+        _ => {
+            for r in a.data.repos { if id == "repo:${r.id}" { return r.name.clone() } }
+            "Removed source"
+        },
+    }
+}
+
+/// A rough range from typical bytes per pixel. The exact size is shown after export.
+pub fn size_estimate(st: Style, s: Settings) -> str {
+    let px = st.width.to_f64() * st.height.to_f64()
+    let (lo, hi): (f64, f64) = match s.format {
+        "jpeg" => (0.1 * s.quality.to_f64() / 92.0, 0.5 * s.quality.to_f64() / 92.0),
+        "webp" => (0.8, 2.0),
+        _ => (1.0, 2.6),
+    }
+    "Usually ${megabytes(px * lo)} to ${megabytes(px * hi)}."
+}
+
+pub fn megabytes(bytes: f64) -> str {
+    if bytes < 1_000_000.0 { return "${(bytes / 1000.0).ceil().to_u64()} kB" }
+    let big = bytes >= 1.0e9
+    let tenths = (bytes / (if big { 1.0e8 } else { 1.0e5 }) + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} ${if big { "GB" } else { "MB" }}"
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }

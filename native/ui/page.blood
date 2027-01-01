@@ -1,0 +1,210 @@
+/// The page frame: the scrolling body, the bar with the four places, sheets and messages.
+namespace qw.native
+
+const PLACES: [(str, str, str); 4] = [
+    ("images", "Images", "picture"), ("quotes", "Quotes", "quote"), ("create", "Create", "brush"), ("settings", "Settings", "gear"),
+]
+
+/// Scrolls that hold the page and the sheet, for the host.
+pub fn page_scroll() -> ui.Id { ui.key("root").child("frame").child("main") }
+pub fn sheet_scroll() -> ui.Id { ui.key("root").child("sheet").child("anchor").child("panel").child("scroll") }
+/// The visible part of the picture grid is measured from here.
+pub fn Native.grid_id(m: Native) -> ui.Id {
+    if m.app.dialog is .PickWallpaper {} { sheet_scroll().child("body").child("grid") } else { page_scroll().child("body").child("grid") }
+}
+
+/// The preview's touch area. A finger there moves the quote, also up and down.
+pub fn grab_id() -> ui.Id { ui.key("root").child("frame").child("studio").child("stage").child("row").child("frame").child("grab") }
+
+/// Every place where a field can sit. The host uses the first that is on screen.
+pub fn field_ids(name: str) -> [ui.Id; 3] {
+    let key = "f-$name"
+    [sheet_scroll().child("body").child(key), page_scroll().child("body").child(key), ui.key("root").child("frame").child("studio").child("tools").child("panel").child("body").child(key)]
+}
+
+/// Whether the keyboard covers the lower part of the window.
+fn Native.typing(m: Native) -> bool { m.edges.bottom > 120.0 }
+
+fn Native.page(m: Native, mut v: ui.View<Msg>) {
+    let l = m.look
+    let e = m.edges
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(l.bg)) }) }) { mut v =>
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: e.left, top: e.top, right: e.right, bottom: if m.typing() { e.bottom } else { 0.0 } } }) { mut v =>
+            if m.app.screen == "create" {
+                m.studio(mut v)
+            } else {
+                v.scroll("main", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overscroll: .Stretch }) }) { mut v =>
+                    v.col("body", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 24.0 } }) { mut v =>
+                        m.news(mut v)
+                        if !m.app.loaded { m.waiting(mut v, 3) } else { match m.app.screen {
+                            "quotes" => m.quotes_page(mut v),
+                            "settings" => m.settings_page(mut v),
+                            _ => m.images_page(mut v),
+                        } }
+                    }
+                }
+            }
+            if !m.typing() { m.places(mut v) }
+        }
+        if m.full() { m.full_preview(mut v) }
+        if m.app.dialog != .None { m.dialog(mut v, "sheet") }
+        if !(m.menu is .None) { m.menu_sheet(mut v) }
+        m.toast(mut v)
+    }
+}
+
+/// Messages about the app as a whole.
+fn Native.news(m: Native, mut v: ui.View<Msg>) {
+    let a = m.app
+    if a.read_only { m.alert(mut v, "old", "Your data was saved by a newer version of QuoteWall. Nothing will be changed until you update the app.") }
+    if !a.host.online { m.note(mut v, "offline", "Offline. Stored images, folders, quotes and export still work.") }
+}
+
+priv fn Native.places(m: Native, mut v: ui.View<Msg>) {
+    let l = m.look
+    let e = m.edges
+    let size = std.num.min<f32>(m.sp(12.0), 14.0)
+    let bar = v.style(ui.Style { bg: .Some(rgb(l.surface)), pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: e.bottom + 4.0 } })
+    v.row("places", ui.Box { h: .Hug, style: bar }) { mut v =>
+        for p in PLACES {
+            let on = p.0 == m.app.screen
+            v.stack(p.0, ui.Box { w: .Fill, h: .Fixed { pt: 54.0 } }) { mut v =>
+                v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+                    v.decorative()
+                    icon(mut v, "icon", p.2, 24.0, rgb(if on { l.accent } else { l.soft }))
+                    let st = v.style(ui.Style { font: ui.Font.sized(size, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(rgb(if on { l.accent } else { l.soft })) })
+                    v.text("label", p.1, st)
+                }
+                m.cover(mut v, p.1, act("go", p.0))
+                if on { v.describe(ui.SELECTED, "") }
+            }
+        }
+    }
+}
+
+/// An invisible button over the current stack.
+fn Native.cover(m: Native, mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(m.look.ink).with_alpha(0.08)), radius: RADIUS,
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0), color: .Some(ui.Color.clear()),
+    })
+    v.button_box("action", label, .Fill, .Fill, st, msg)
+}
+
+/// A sheet at the bottom edge over a dimmed page. Tapping beside it or pressing Back closes it.
+fn Native.sheet(m: Native, mut v: ui.View<Msg>, key: str, title: str, move shut: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let l = m.look
+    let e = m.edges
+    // The preview stays clear while a color is chosen.
+    let shade: f32 = if m.menu is .Color { .. } { 0.0 } else { 0.5 }
+    let low: f32 = if m.typing() { e.bottom } else { 0.0 }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, shade)), pad: ui.Insets { left: e.left, top: e.top + 24.0, right: e.right, bottom: low } })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("beside", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(shut.clone())
+        v.decorative()
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+            let face = v.style(ui.Style { bg: .Some(rgb(l.bg)), radii: .Some(ui.CornerRadii { tl: 18.0, tr: 18.0, br: 0.0, bl: 0.0 }), blocks_input: true })
+            v.col("panel", ui.Box { h: .Hug, max_w: 592.0, style: face }) { mut v =>
+                v.row("title", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, top: 8.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+                    v.describe_pane_title(title)
+                    v.key(.Escape, ui.Mods {}, shut.clone())
+                    m.heading(mut v, "text", title, 19.0)
+                    m.icon_button(mut v, "close", "x", "Close", false, shut.clone())
+                }
+                v.scroll("scroll", ui.Box { h: .Hug, max_h: m.sheet_h(), style: v.style(ui.Style { overscroll: .Stretch }) }) { mut v =>
+                    v.col("body", ui.Box { gap: 12.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: (if m.typing() { 0.0 } else { e.bottom }) + 20.0 } }) { mut v => body(mut v) }
+                }
+            }
+        }
+    }
+}
+
+/// Room for a sheet's content.
+pub fn Native.sheet_h(m: Native) -> f32 { std.num.max<f32>(m.size.h - m.edges.top - (if m.typing() { m.edges.bottom } else { 0.0 }) - 24.0 - 60.0, 120.0) }
+
+priv fn Native.menu_sheet(m: Native, mut v: ui.View<Msg>) {
+    match m.menu {
+        .None => {},
+        .List { title, cur, items, .. } => {
+            m.sheet(mut v, "menu", title, .Shut) { mut v =>
+                let group: str = ""
+                for i in 0..items.len() {
+                    let c = items[i]
+                    if c.group != group {
+                        group = c.group.clone()
+                        m.para(mut v, "group.$i", group, 14.0, m.look.soft, ui.FACE_SEMIBOLD)
+                    }
+                    m.line(mut v, "item.$i", c.label, "", c.value == cur, .Choose { value: c.value.clone() })
+                    v.describe_radio(c.value == cur)
+                }
+            }
+        },
+        .Color { title, id } => {
+            m.sheet(mut v, "menu", title, .Shut) { mut v => m.color_menu(mut v, id) }
+        },
+    }
+}
+
+const SWATCHES: [str; 18] = [
+    "#ffffff", "#e8e4da", "#c9c9c9", "#8a8a8a", "#3a3a3a", "#000000", "#f4d35e", "#ee964b", "#d1495b", "#9b5de5", "#5a7dd8", "#1f2a44",
+    "#7ad9bd", "#0a6552", "#6b9080", "#a44a3f", "#6b4a5e", "#f7c6c7",
+]
+
+priv fn Native.color_menu(m: Native, mut v: ui.View<Msg>, id: str) {
+    let cur = qw.color_of(m.app.editor.comp, id)
+    let c = qw.parse_color(cur) ?? 0
+    let side = std.num.min<f32>((m.body_w() - 5.0 * 8.0) / 6.0, 64.0)
+    for r in 0..3u64 {
+        v.row("swatches.$r", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            for i in r * 6..r * 6 + 6 {
+                let on = SWATCHES[i] == cur
+                let st = v.style(ui.Style {
+                    bg: .Some(rgb(qw.parse_color(SWATCHES[i]) ?? 0)), hover_bg: .Some(rgb(qw.parse_color(SWATCHES[i]) ?? 0)), radius: 10.0,
+                    border: .Some(rgb(if on { m.look.accent } else { m.look.edge })), border_w: if on { 4.0 } else { 1.0 }, font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero(),
+                })
+                v.button_box(SWATCHES[i], "Color ${SWATCHES[i]}", .Fixed { pt: side }, .Fixed { pt: 44.0 }, st, act("style", id, SWATCHES[i]))
+            }
+        }
+    }
+    for part in [("Red", 16u32), ("Green", 8), ("Blue", 0)] {
+        m.slider(mut v, part.0, part.0, ((c >> part.1) & 255).to_f64(), 0, 255, "", |n: i64| -> Msg {
+            act("style", id, hex((c & ~(255u32 << part.1)) | (n.to_u32() << part.1)))
+        })
+    }
+    m.button(mut v, "done", "Done", .Primary, .Fill, .Shut)
+}
+
+fn hex(c: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = "#"
+    for i in 0..6u32 {
+        let d = ((c >> (20 - i * 4)) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+priv fn Native.toast(m: Native, mut v: ui.View<Msg>) {
+    let text = m.app.toast
+    if text.is_empty() { return }
+    let l = m.look
+    // In Create the message stands above "Set as wallpaper".
+    let bar: f32 = if m.app.screen == "create" && m.app.dialog == .None { m.touch() + 12.0 } else { 0.0 }
+    let bottom = m.edges.bottom + (if m.typing() { 12.0 } else { 74.0 + bar })
+    // An `overlay` style here would take every touch on the page.
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(l.ink)), radius: RADIUS, blocks_input: true, pad: ui.Insets { left: 16.0, top: 6.0, right: 4.0, bottom: 6.0 } })
+        v.row("toast", ui.Box { h: .Hug, max_w: 560.0, align: .Center, gap: 8.0, style: st }) { mut v =>
+            m.para(mut v, "text", text, 15.0, l.bg, ui.FACE_REGULAR)
+            v.describe_live_polite()
+            v.stack("close", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 } }) { mut v =>
+                v.row("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    icon(mut v, "icon", "x", 20.0, rgb(l.bg))
+                }
+                m.cover(mut v, "Dismiss", act("toast_close"))
+            }
+        }
+    }
+}

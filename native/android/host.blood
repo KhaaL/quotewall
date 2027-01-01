@@ -1,0 +1,36 @@
+/// Android layers for the core's effects. `bridge.c` implements the imports.
+namespace qw.android
+
+pub extern service Bridge {
+    fn register_view(vm: u64) -> i32 = "blood_android_register_view";
+    fn register(vm: u64) -> i32 = "qw_register";
+    fn now() -> u64 = "qw_now";
+    fn seed() -> u64 = "qw_seed";
+    /// Hands a JSON list of commands to `Engine.run` in Java.
+    fn run(@ptr json: [u8], len: u64) = "qw_run";
+}
+
+/// Text on an Android canvas. The font family crosses as its name.
+pub extern service Canvas {
+    fn width(@ptr family: [u8], family_len: u64, weight: u32, italic: u32, size: f64, spacing: f64, @ptr text: [u8], text_len: u64) -> f64 = "qw_text_width";
+    fn begin(w: u32, h: u32) = "qw_text_begin";
+    fn line(@ptr family: [u8], family_len: u64, weight: u32, italic: u32, size: f64, spacing: f64, @ptr text: [u8], text_len: u64, x: f64, y: f64, stroke: f64) = "qw_text_line";
+    fn take(@ptr mut out: [u8], len: u64) = "qw_text_take";
+}
+
+pub layer HostClock: qw.Clock needs { Bridge } { fn now_ms() -> u64 { Bridge.now() } }
+pub layer HostEntropy: qw.Entropy needs { Bridge } { fn seed() -> u64 { Bridge.seed() } }
+
+pub layer HostGlyphs: qw.Glyphs needs { Canvas } {
+    fn width(font: qw.Font, text: str) -> f64 {
+        Canvas.width(std.bytes.of_str(font.family), font.family.len(), font.weight, if font.italic { 1 } else { 0 }, font.size, font.spacing, std.bytes.of_str(text), text.len())
+    }
+    fn begin(w: u32, h: u32) -> () { Canvas.begin(w, h) }
+    fn line(font: qw.Font, text: str, x: f64, baseline: f64, stroke: f64) -> () {
+        Canvas.line(std.bytes.of_str(font.family), font.family.len(), font.weight, if font.italic { 1 } else { 0 }, font.size, font.spacing, std.bytes.of_str(text), text.len(), x, baseline, stroke)
+    }
+    fn take(mut out: [u8]) -> () {
+        let n = out.len()
+        Canvas.take(mut out, n)
+    }
+}

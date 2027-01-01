@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "name": "Classics",
+  "license": "Public domain. docs/licensing.md has the reasons.",
+  "quotes": [
+    {"text": "If you have built castles in the air, your work need not be lost; that is where they should be. Now put the foundations under them.", "author": "Henry David Thoreau", "source": "Walden, 1854", "url": "https://www.gutenberg.org/ebooks/205", "language": "en", "tags": ["work", "courage"]},
+    {"text": "Things do not change; we change.", "author": "Henry David Thoreau", "source": "Walden, 1854", "url": "https://www.gutenberg.org/ebooks/205", "language": "en", "tags": ["change"]},
+    {"text": "Nothing can bring you peace but yourself.", "author": "Ralph Waldo Emerson", "source": "Self-Reliance, 1841", "url": "https://www.gutenberg.org/ebooks/2944", "language": "en", "tags": ["calm", "self"]},
+    {"text": "We have all a better guide in ourselves, if we would attend to it, than any other person can be.", "author": "Jane Austen", "source": "Mansfield Park, 1814", "url": "https://www.gutenberg.org/ebooks/141", "language": "en", "tags": ["self"]},
+    {"text": "I am no bird; and no net ensnares me; I am a free human being with an independent will.", "author": "Charlotte Brontë", "source": "Jane Eyre, 1847", "url": "https://www.gutenberg.org/ebooks/1260", "language": "en", "tags": ["freedom", "self"]},
+    {"text": "This above all: to thine own self be true.", "author": "William Shakespeare", "source": "Hamlet", "url": "https://www.gutenberg.org/ebooks/1524", "language": "en", "tags": ["self"]},
+    {"text": "Hope is the thing with feathers\nThat perches in the soul,\nAnd sings the tune without the words,\nAnd never stops at all.", "author": "Emily Dickinson", "source": "Poems, 1891", "url": "https://www.gutenberg.org/ebooks/12242", "language": "en", "tags": ["hope"]},
+    {"text": "I am large, I contain multitudes.", "author": "Walt Whitman", "source": "Leaves of Grass", "url": "https://www.gutenberg.org/ebooks/1322", "language": "en", "tags": ["self"]},
+    {"text": "Look within; within is the fountain of all good.", "author": "Marcus Aurelius", "source": "Meditations, translated by Meric Casaubon", "url": "https://www.gutenberg.org/ebooks/2680", "language": "en", "tags": ["calm", "self"]},
+    {"text": "Men are disturbed not by things, but by the views which they take of things.", "author": "Epictetus", "source": "The Enchiridion, translated by Thomas Wentworth Higginson", "url": "https://www.gutenberg.org/ebooks/45109", "language": "en", "tags": ["calm"]},
+    {"text": "The journey of a thousand li commenced with a single step.", "author": "Lao Tzu", "source": "The Tao Teh King, translated by James Legge", "url": "https://www.gutenberg.org/ebooks/216", "language": "en", "tags": ["work", "courage"]},
+    {"text": "I’m not afraid of storms, for I’m learning how to sail my ship.", "author": "Louisa May Alcott", "source": "Little Women, 1869", "url": "https://www.gutenberg.org/ebooks/514", "language": "en", "tags": ["courage"]},
+    {"text": "Beware, for I am fearless and therefore powerful.", "author": "Mary Shelley", "source": "Frankenstein, 1818", "url": "https://www.gutenberg.org/ebooks/84", "language": "en", "tags": ["courage"]},
+    {"text": "There is nothing in the world so irresistibly contagious as laughter and good-humour.", "author": "Charles Dickens", "source": "A Christmas Carol, 1843", "url": "https://www.gutenberg.org/ebooks/46", "language": "en", "tags": ["joy"]},
+    {"text": "We are all in the gutter, but some of us are looking at the stars.", "author": "Oscar Wilde", "source": "Lady Windermere’s Fan, 1892", "url": "https://www.gutenberg.org/ebooks/790", "language": "en", "tags": ["hope"]},
+    {"text": "What do we live for, if it is not to make life less difficult to each other?", "author": "George Eliot", "source": "Middlemarch, 1872", "url": "https://www.gutenberg.org/ebooks/145", "language": "en", "tags": ["kindness"]},
+    {"text": "Work is love made visible.", "author": "Kahlil Gibran", "source": "The Prophet, 1923", "url": "https://www.gutenberg.org/ebooks/58585", "language": "en", "tags": ["work", "kindness"]},
+    {"text": "Isn’t it nice to think that tomorrow is a new day with no mistakes in it yet?", "author": "L. M. Montgomery", "source": "Anne of Green Gables, 1908", "url": "https://www.gutenberg.org/ebooks/45", "language": "en", "tags": ["hope"]},
+    {"text": "I do not wish them to have power over men; but over themselves.", "author": "Mary Wollstonecraft", "source": "A Vindication of the Rights of Woman, 1792", "url": "https://www.gutenberg.org/ebooks/3420", "language": "en", "tags": ["freedom"]},
+    {"text": "One must still have chaos in one, to give birth to a dancing star.", "author": "Friedrich Nietzsche", "source": "Thus Spake Zarathustra, translated by Thomas Common", "url": "https://www.gutenberg.org/ebooks/1998", "language": "en", "tags": ["courage"]}
+  ]
+}

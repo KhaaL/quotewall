@@ -1,0 +1,369 @@
+/// Colors, text and touch controls. Every target is at least 44 dp high.
+namespace qw.native
+
+/// The light or the dark palette.
+@derive(Copy, Eq)
+pub struct Look {
+    pub dark: bool
+    pub bg: u32
+    pub surface: u32
+    pub sunk: u32
+    pub ink: u32
+    pub soft: u32
+    pub line: u32
+    pub edge: u32
+    pub accent: u32
+    pub on_accent: u32
+    pub tint: u32
+    pub bad: u32
+    pub bad_tint: u32
+}
+
+pub const LIGHT: Look = Look {
+    dark: false, bg: 0xf2f4f3, surface: 0xffffff, sunk: 0xe5e9e7, ink: 0x14201d, soft: 0x51605b, line: 0xcdd5d2, edge: 0x76857f,
+    accent: 0x0a6552, on_accent: 0xffffff, tint: 0xd8ebe5, bad: 0xa5281b, bad_tint: 0xfbe7e3,
+}
+pub const DARK: Look = Look {
+    dark: true, bg: 0x101514, surface: 0x1a2120, sunk: 0x252e2c, ink: 0xe8eeec, soft: 0xa3b1ad, line: 0x36413e, edge: 0x7f8f8a,
+    accent: 0x7ad9bd, on_accent: 0x06251d, tint: 0x1d3d35, bad: 0xff9d8f, bad_tint: 0x3f221d,
+}
+
+const RADIUS: f32 = 10.0
+
+@derive(Copy, Eq)
+pub enum Kind { Plain, Primary, Danger, Text }
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn act(name: str, id: str = "", value: str = "") -> Msg { .Act { act: name.clone(), id: id.clone(), value: value.clone() } }
+
+/// The height of a control whose label uses the 16 sp size.
+fn Native.touch(m: Native) -> f32 { std.num.max<f32>(44.0, m.sp(16.0) * 1.4 + 16.0) }
+
+// ---- Text ----
+
+fn Native.type_of(m: Native, mut v: ui.View<Msg>, size: f32, color: u32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(m.sp(size), face), color: .Some(rgb(color)) })
+}
+
+fn Native.para(m: Native, mut v: ui.View<Msg>, key: str, text: str, size: f32, color: u32, face: u8) {
+    if text.is_empty() { return }
+    let st = m.type_of(mut v, size, color, face)
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn Native.body(m: Native, mut v: ui.View<Msg>, key: str, text: str) { m.para(mut v, key, text, 16.0, m.look.ink, ui.FACE_REGULAR) }
+fn Native.note(m: Native, mut v: ui.View<Msg>, key: str, text: str) { m.para(mut v, key, text, 14.0, m.look.soft, ui.FACE_REGULAR) }
+
+fn Native.heading(m: Native, mut v: ui.View<Msg>, key: str, text: str, size: f32 = 18.0) {
+    m.para(mut v, key, text, size, m.look.ink, ui.FACE_SEMIBOLD)
+    v.describe_heading()
+}
+
+/// Shortens `text` to one line of `width`.
+fn clip(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> str {
+    let line = std.text.join(text.trim().split("\n"), " ")
+    // Byte positions where a character ends. No line on a phone shows more than 200.
+    let ends: Vec<u64> = [0]
+    for i in 1..line.len() + 1 {
+        if ends.len() > 200 { break }
+        if i == line.len() || (line.byte(i) & 192) != 128 { ends.push(i) }
+    }
+    let last = ends[ends.len() - 1]
+    if last == line.len() && v.measure_text(line, font) <= width { return line }
+    let lo: u64 = 0
+    let hi = ends.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text("${line[..ends[mid]]}…", font) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    "${line[..ends[lo]].trim()}…"
+}
+
+// ---- Buttons ----
+
+fn Native.button_style(m: Native, mut v: ui.View<Msg>, kind: Kind, align: ui.TextAlign = .Center) -> ui.StyleId {
+    let l = m.look
+    let (bg, ink, border) = match kind {
+        .Primary => (rgb(l.accent), l.on_accent, rgb(l.accent)),
+        .Danger => (rgb(l.surface), l.bad, rgb(l.bad)),
+        .Text => (ui.Color.clear(), l.accent, ui.Color.clear()),
+        .Plain => (rgb(l.surface), l.ink, rgb(l.edge)),
+    }
+    let pressed = if kind is .Primary { ui.Color.mix_srgb(rgb(l.accent), rgb(l.ink), 0.2) } else { rgb(l.sunk) }
+    let face = if kind is .Primary | .Danger { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(bg), pressed_bg: .Some(pressed), border: .Some(border), border_w: if kind is .Text { 0.0 } else { 1.0 },
+        color: .Some(rgb(ink)), radius: RADIUS, pad: ui.Insets.xy(if kind is .Text { 6.0 } else { 14.0 }, 6.0),
+        font: ui.Font.aligned(m.sp(16.0), face, align),
+    })
+}
+
+fn Native.button(m: Native, mut v: ui.View<Msg>, key: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
+    let st = m.button_style(mut v, kind)
+    v.button_box(key, label, w, .Fixed { pt: m.touch() }, st, msg)
+}
+
+/// A button that is shown but cannot be pressed.
+fn Native.idle_button(m: Native, mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(m.look.sunk)), radius: RADIUS, color: .Some(rgb(m.look.soft)), pad: ui.Insets.xy(14.0, 6.0),
+        font: ui.Font.aligned(m.sp(16.0), ui.FACE_REGULAR, .Center),
+    })
+    v.row(key, ui.Box { h: .Fixed { pt: m.touch() }, align: .Center, style: st }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, v.style(ui.Style { color: .Some(rgb(m.look.soft)), font: ui.Font.aligned(m.sp(16.0), ui.FACE_REGULAR, .Center) }))
+    }
+    v.describe(ui.DISABLED, "")
+}
+
+struct Item {
+    key: str
+    label: str
+    kind: Kind = .Plain
+    msg: Msg
+    /// Chips only.
+    on: bool = false
+}
+
+fn item(label: str, kind: Kind, move msg: Msg) -> Item { Item { key: label.clone(), label: label.clone(), kind, msg } }
+
+/// Lays buttons side by side and starts a new line when `width` is full.
+fn Native.buttons(m: Native, mut v: ui.View<Msg>, key: str, width: f32, items: Vec<Item>, chips: bool = false) {
+    let font = ui.Font.sized(m.sp(if chips { 15.0 } else { 16.0 }), ui.FACE_SEMIBOLD)
+    let pad: f32 = if chips { 28.0 } else { 34.0 }
+    let lines: Vec<Vec<(u64, f32)>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..items.len() {
+        let w = std.num.min<f32>(width, v.measure_text(items[i].label, font) + (if items[i].kind is .Text { 14.0 } else { pad }))
+        if used > 0.0 && used + 8.0 + w > width {
+            lines.push([])
+            used = 0.0
+        }
+        let at = lines.len() - 1
+        lines[at].push((i, w))
+        used += w + 8.0
+    }
+    if items.is_empty() { return }
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        for n in 0..lines.len() {
+            v.row_ix(n, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for p in lines[n] {
+                    let it = items[p.0]
+                    if chips {
+                        let on = it.on
+                        let l = m.look
+                        let st = v.style(ui.Style {
+                            bg: .Some(rgb(if on { l.tint } else { l.surface })), hover_bg: .Some(rgb(if on { l.tint } else { l.surface })), pressed_bg: .Some(rgb(l.sunk)),
+                            border: .Some(rgb(if on { l.accent } else { l.line })), border_w: 1.0, radius: m.touch() / 2.0, pad: ui.Insets.xy(12.0, 6.0),
+                            color: .Some(rgb(if on { l.accent } else { l.ink })), font: ui.Font.aligned(m.sp(15.0), if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center),
+                        })
+                        v.button_box(it.key, it.label, .Fixed { pt: p.1 }, .Fixed { pt: m.touch() }, st, it.msg.clone())
+                        v.describe(if on { ui.SELECTED } else { 0 }, "")
+                    } else {
+                        m.button(mut v, it.key, it.label, it.kind, .Fixed { pt: p.1 }, it.msg.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An icon with a 44 dp target. `label` is read by a screen reader.
+fn Native.icon_button(m: Native, mut v: ui.View<Msg>, key: str, glyph: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(m.look.sunk)), corners: .Circle,
+            pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0), color: .Some(ui.Color.clear()),
+        })
+        v.button_box("action", label, .Fill, .Fill, st, msg)
+        v.row("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "icon", glyph, 24.0, rgb(if on { m.look.accent } else { m.look.ink }))
+        }
+    }
+}
+
+// ---- Values ----
+
+fn text_of(items: Vec<Choice>, cur: str) -> str {
+    for i in items { if i.value == cur { return i.label.clone() } }
+    ""
+}
+
+fn choice(value: str, label: str) -> Choice { Choice { value: value.clone(), label: label.clone() } }
+
+/// A labeled value that opens a menu. With `act` "put" the choice stays in the dialog's form.
+fn Native.select(m: Native, mut v: ui.View<Msg>, key: str, act: str, id: str, label: str, cur: str, items: Vec<Choice>, w: ui.Sizing = .Fill) {
+    v.col(key, ui.Box { w, gap: 4.0 }) { mut v =>
+        m.note(mut v, "label", label)
+        let shown = text_of(items, cur)
+        v.stack("box", ui.Box { h: .Fixed { pt: m.touch() } }) { mut v =>
+            let st = m.button_style(mut v, .Plain, .Left)
+            v.button_box("action", if shown.is_empty() { "Choose" } else { shown }, .Fill, .Fill, st,
+                .Open { menu: .List { title: label.clone(), act: act.clone(), id: id.clone(), cur: cur.clone(), items: items.clone() } })
+            v.describe(0, label)
+            v.row("mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                v.decorative()
+                icon(mut v, "icon", "down", 18.0, rgb(m.look.soft))
+            }
+        }
+    }
+}
+
+fn Native.color(m: Native, mut v: ui.View<Msg>, id: str, label: str, value: str) {
+    v.stack("color.$id", ui.Box { h: .Fixed { pt: m.touch() } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(m.look.sunk)), radius: RADIUS, color: .Some(rgb(m.look.ink)),
+            font: ui.Font.sized(m.sp(16.0), ui.FACE_REGULAR), pad: ui.Insets { left: 56.0, top: 6.0, right: 6.0, bottom: 6.0 },
+        })
+        v.button_box("action", label, .Fill, .Fill, st, .Open { menu: .Color { title: label.clone(), id: id.clone() } })
+        v.describe(0, value)
+        v.row("mark", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            let chip = v.style(ui.Style { bg: .Some(rgb(qw.parse_color(value) ?? 0)), border: .Some(rgb(m.look.edge)), border_w: 1.0, radius: 8.0 })
+            v.rect("chip", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 32.0 }, style: chip })
+        }
+    }
+}
+
+/// The line between the entries of a list.
+fn Native.rule(m: Native, mut v: ui.View<Msg>) {
+    v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(rgb(m.look.line)) }) })
+}
+
+fn Native.switch(m: Native, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let l = m.look
+    v.stack(key, ui.Box { h: .Hug, min_h: m.touch() }) { mut v =>
+        // The label sets the height, so long ones can wrap.
+        v.row("face", ui.Box { h: .Hug, min_h: m.touch(), align: .Center, gap: 12.0 }) { mut v =>
+            v.decorative()
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(if on { l.accent } else { l.edge })), pad: ui.Insets.all(3.0) })
+            v.row("track", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 28.0 }, style: track, justify: if on { .End } else { .Start } }) { mut v =>
+                let thumb = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(if on { l.on_accent } else { 0xffffff })) })
+                v.rect("thumb", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: thumb })
+            }
+            m.body(mut v, "label", label)
+        }
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(l.ink).with_alpha(0.06)), radius: RADIUS,
+            pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0), color: .Some(ui.Color.clear()),
+        })
+        v.button_box("action", label, .Fill, .Fill, st, msg)
+        v.describe_switch(on)
+    }
+}
+
+/// An integer slider. A press that moves mostly up or down changes nothing.
+fn Native.slider(m: Native, mut v: ui.View<Msg>, key: str, label: str, value: f64, lo: i64, hi: i64, unit: str, send: |i64| -> Msg) {
+    let l = m.look
+    let now = std.num.min(std.num.max((if value < 0.0 { value - 0.5 } else { value + 0.5 }).to_i64(), lo), hi)
+    let share = (now - lo).to_f32() / (hi - lo).to_f32()
+    v.col(key, ui.Box { gap: 0.0 }) { mut v =>
+        v.row("top", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            m.note(mut v, "label", label)
+            let st = v.style(ui.Style { font: ui.Font.sized(m.sp(14.0), ui.FACE_REGULAR), color: .Some(rgb(l.soft)) })
+            v.text("value", "$now$unit", st)
+        }
+        v.stack("bar", ui.Box { h: .Fixed { pt: 44.0 } }) { mut v =>
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                let done = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(l.accent)) })
+                let rest = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(l.line)) })
+                let knob = v.style(ui.Style { corners: .Circle, bg: .Some(rgb(l.accent)), border: .Some(rgb(l.bg)), border_w: 2.0 })
+                v.grid("track", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }, [
+                    .Fr { n: std.num.max<f32>(share, 0.0001) }, .Fixed { pt: 24.0 }, .Fr { n: std.num.max<f32>(1.0 - share, 0.0001) },
+                ]) { mut v =>
+                    v.col("a", ui.Box { h: .Fixed { pt: 24.0 }, justify: .Center }) { mut v => v.rect("done", ui.Box { h: .Fixed { pt: 4.0 }, style: done }) }
+                    v.rect("knob", ui.Box { h: .Fixed { pt: 24.0 }, style: knob })
+                    v.col("b", ui.Box { h: .Fixed { pt: 24.0 }, justify: .Center }) { mut v => v.rect("rest", ui.Box { h: .Fixed { pt: 4.0 }, style: rest }) }
+                }
+            }
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(),
+                font: ui.Font.sized(0.0, 0), color: .Some(ui.Color.clear()),
+            })
+            let step = std.num.max((hi - lo) / 20, 1)
+            v.button_box("action", label, .Fill, .Fill, st, send(std.num.min(now + step, hi)))
+            v.describe_range(now.to_f32(), lo.to_f32(), hi.to_f32(), true, true)
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                let tap = ev.kind is .End && ev.dx.abs() < 8.0 && ev.dy.abs() < 8.0
+                if !tap && !(ev.kind is .Move && ev.dx.abs() >= 8.0) { return .None }
+                let r = ui.clamp01((ev.x - ev.rect.x - 12.0) / std.num.max<f32>(ev.rect.w - 24.0, 1.0))
+                let next = lo + (r * (hi - lo).to_f32() + 0.5).to_i64()
+                if next == now { .None } else { .Some(send(next)) }
+            })
+            v.on_key(.Left, ui.Mods {}, send(std.num.max(now - step, lo)))
+            v.on_key(.Right, ui.Mods {}, send(std.num.min(now + step, hi)))
+        }
+    }
+}
+
+/// The text field `name` with its label.
+fn Native.field(m: Native, mut v: ui.View<Msg>, name: str, label: str, plain: bool = false) {
+    for f in m.fields {
+        if f.name == name {
+            if !plain { m.note(mut v, "label-$name", label) }
+            let st = ui.Style { bg: .Some(rgb(m.look.surface)), border: .Some(rgb(m.look.edge)), border_w: 1.0, radius: RADIUS, pad: ui.Insets.xy(12.0, 8.0) }
+            f.edit.declare(mut v, "f-$name", label, st)
+            return
+        }
+    }
+}
+
+// ---- Groups ----
+
+fn Native.alert(m: Native, mut v: ui.View<Msg>, key: str, text: str, bad: bool = true) {
+    if text.is_empty() { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(if bad { m.look.bad_tint } else { m.look.tint })), radius: RADIUS, pad: ui.Insets.xy(12.0, 10.0) })
+    v.col(key, ui.Box { style: st }) { mut v => m.para(mut v, "text", text, 15.0, m.look.ink, ui.FACE_REGULAR) }
+    v.describe_live_polite()
+}
+
+/// A title that shows or hides what follows. Answers whether it is open.
+fn Native.fold(m: Native, mut v: ui.View<Msg>, key: str, title: str) -> bool {
+    let open = m.unfolded.contains(key)
+    v.stack("fold.$key", ui.Box { h: .Fixed { pt: m.touch() } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(rgb(m.look.sunk)), radius: RADIUS, color: .Some(rgb(m.look.ink)),
+            font: ui.Font.sized(m.sp(16.0), ui.FACE_SEMIBOLD), pad: ui.Insets { left: 30.0, top: 6.0, right: 6.0, bottom: 6.0 },
+        })
+        v.button_box("action", title, .Fill, .Fill, st, .Fold { key: key.clone() })
+        v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        v.row("mark", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "icon", if open { "down" } else { "right" }, 20.0, rgb(m.look.soft))
+        }
+    }
+    open
+}
+
+/// A list row with a title and a smaller second line.
+fn Native.line(m: Native, mut v: ui.View<Msg>, key: str, title: str, sub: str, on: bool, move msg: Msg) {
+    let l = m.look
+    let h = if sub.is_empty() { m.touch() } else { m.sp(16.0) * 1.35 + m.sp(13.0) * 1.35 + 18.0 }
+    v.stack(key, ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        let base = rgb(if on { l.tint } else { l.surface })
+        let st = v.style(ui.Style {
+            bg: .Some(base), hover_bg: .Some(base), pressed_bg: .Some(rgb(l.sunk)), radius: RADIUS, pad: ui.Insets.zero(),
+            border: .Some(rgb(if on { l.accent } else { l.line })), border_w: 1.0, font: ui.Font.sized(0.0, 0), color: .Some(ui.Color.clear()),
+        })
+        v.button_box("action", if sub.is_empty() { title.clone() } else { "$title, $sub" }, .Fill, .Fill, st, msg)
+        if on { v.describe(ui.SELECTED, "") }
+        v.col("face", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            let w = m.body_w() - 60.0
+            let shown = clip(mut v, title, w, ui.Font.sized(m.sp(16.0), ui.FACE_REGULAR))
+            m.body(mut v, "title", shown)
+            let small = clip(mut v, sub, w, ui.Font.sized(m.sp(13.0), ui.FACE_REGULAR))
+            m.para(mut v, "sub", if sub.is_empty() { "" } else { small }, 13.0, l.soft, ui.FACE_REGULAR)
+        }
+    }
+}
+
+fn Native.empty(m: Native, mut v: ui.View<Msg>, title: str, body: str, actions: Vec<Item>) {
+    v.col("empty", ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 28.0) }) { mut v =>
+        m.heading(mut v, "title", title)
+        if !body.is_empty() { m.para(mut v, "body", body, 16.0, m.look.soft, ui.FACE_REGULAR) }
+        m.buttons(mut v, "actions", m.body_w() - 16.0, actions)
+    }
+}

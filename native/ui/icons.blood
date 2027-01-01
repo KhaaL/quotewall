@@ -1,0 +1,130 @@
+/// Line icons drawn on a 24 by 24 grid.
+namespace qw.native
+
+struct Pen {
+    k: f32
+    st: ui.canvas.StrokeStyle
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, name: str, side: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
+        let k = side / 24.0
+        let p = Pen { k, st: ui.canvas.StrokeStyle { width: 1.7 * k, ink, caps: ui.CAP_ROUND } }
+        shape(mut c, p, name, ink)
+    }
+}
+
+/// Lines through `pts`, given as x and y in turn.
+fn Pen.path(p: Pen, mut c: ui.canvas.Ctx, pts: [f32]) {
+    let i: u64 = 2
+    while i + 1 < pts.len() {
+        c.line(ui.canvas.Pt.new(pts[i - 2] * p.k, pts[i - 1] * p.k), ui.canvas.Pt.new(pts[i] * p.k, pts[i + 1] * p.k), p.st)
+        i += 2
+    }
+}
+
+/// An arc around `x`, `y` between two angles in degrees, clockwise from three o'clock.
+fn Pen.arc(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    c.arc(ui.canvas.Pt.new(x * p.k, y * p.k), r * p.k, from * 0.0174533, to * 0.0174533, p.st)
+}
+
+fn Pen.rect(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    p.path(mut c, [x + r, y, x + w - r, y])
+    p.path(mut c, [x + w, y + r, x + w, y + h - r])
+    p.path(mut c, [x + w - r, y + h, x + r, y + h])
+    p.path(mut c, [x, y + h - r, x, y + r])
+    p.arc(mut c, x + r, y + r, r, 180.0, 270.0)
+    p.arc(mut c, x + w - r, y + r, r, 270.0, 360.0)
+    p.arc(mut c, x + w - r, y + h - r, r, 0.0, 90.0)
+    p.arc(mut c, x + r, y + h - r, r, 90.0, 180.0)
+}
+
+fn Pen.dot(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32) {
+    let st = ui.canvas.StrokeStyle { width: p.st.width * 1.5, ..p.st }
+    c.line(ui.canvas.Pt.new((x - 0.05) * p.k, y * p.k), ui.canvas.Pt.new((x + 0.05) * p.k, y * p.k), st)
+}
+
+priv fn heart(mut c: ui.canvas.Ctx, p: Pen) {
+    p.arc(mut c, 7.75, 9.25, 4.9, 135.0, 317.0)
+    p.arc(mut c, 16.25, 9.25, 4.9, 223.0, 405.0)
+    p.path(mut c, [4.3, 12.75, 12.0, 20.4, 19.7, 12.75])
+}
+
+fn shape(mut c: ui.canvas.Ctx, p: Pen, name: str, ink: ui.Color) {
+    match name {
+        "heart" => heart(mut c, p),
+        "heart-full" => {
+            heart(mut c, p)
+            // Two discs and a wedge fill the outline.
+            let fat = Pen { k: p.k, st: ui.canvas.StrokeStyle { width: 5.0 * p.k, ink, caps: ui.CAP_ROUND } }
+            fat.arc(mut c, 7.75, 9.25, 2.4, 0.0, 360.0)
+            fat.arc(mut c, 16.25, 9.25, 2.4, 0.0, 360.0)
+            fat.path(mut c, [7.0, 11.8, 12.0, 16.8, 17.0, 11.8])
+            fat.path(mut c, [9.0, 11.0, 12.0, 13.0, 15.0, 11.0])
+        },
+        "x" => {
+            p.path(mut c, [6.0, 6.0, 18.0, 18.0])
+            p.path(mut c, [18.0, 6.0, 6.0, 18.0])
+        },
+        "down" => p.path(mut c, [6.0, 9.0, 12.0, 15.0, 18.0, 9.0]),
+        "right" => p.path(mut c, [9.0, 6.0, 15.0, 12.0, 9.0, 18.0]),
+        "check" => p.path(mut c, [5.0, 12.5, 10.0, 17.5, 19.0, 7.0]),
+        "pencil" => {
+            p.path(mut c, [4.0, 20.0, 5.0, 15.5, 16.5, 4.0, 20.0, 7.5, 8.5, 19.0, 4.0, 20.0])
+            p.path(mut c, [14.5, 6.0, 18.0, 9.5])
+        },
+        "copy" => {
+            p.rect(mut c, 8.0, 8.0, 12.0, 12.0, 2.0)
+            p.arc(mut c, 14.0, 6.0, 2.0, 270.0, 360.0)
+            p.path(mut c, [14.0, 4.0, 6.0, 4.0])
+            p.arc(mut c, 6.0, 6.0, 2.0, 180.0, 270.0)
+            p.path(mut c, [4.0, 6.0, 4.0, 14.0])
+            p.arc(mut c, 6.0, 14.0, 2.0, 90.0, 180.0)
+        },
+        "trash" => {
+            p.path(mut c, [4.0, 7.0, 20.0, 7.0])
+            p.path(mut c, [9.0, 7.0, 9.0, 4.5, 15.0, 4.5, 15.0, 7.0])
+            p.path(mut c, [6.0, 7.0, 7.0, 20.0, 17.0, 20.0, 18.0, 7.0])
+            p.path(mut c, [10.0, 11.0, 10.0, 16.0])
+            p.path(mut c, [14.0, 11.0, 14.0, 16.0])
+        },
+        "lock" | "unlock" => {
+            p.rect(mut c, 5.0, 11.0, 14.0, 9.0, 2.0)
+            p.path(mut c, [8.0, 11.0, 8.0, 8.0])
+            p.arc(mut c, 12.0, 8.0, 4.0, 180.0, if name == "lock" { 360.0 } else { 337.0 })
+            if name == "lock" { p.path(mut c, [16.0, 8.0, 16.0, 11.0]) }
+        },
+        "dice" => {
+            p.rect(mut c, 4.0, 4.0, 16.0, 16.0, 3.0)
+            for d in [(8.5f32, 8.5f32), (15.5, 8.5), (12.0, 12.0), (8.5, 15.5), (15.5, 15.5)] { p.dot(mut c, d.0, d.1) }
+        },
+        "warning" => {
+            p.path(mut c, [12.0, 4.0, 21.0, 19.5, 3.0, 19.5, 12.0, 4.0])
+            p.path(mut c, [12.0, 10.0, 12.0, 14.0])
+            p.dot(mut c, 12.0, 16.8)
+        },
+        "picture" => {
+            p.path(mut c, [4.0, 5.0, 20.0, 5.0, 20.0, 19.0, 4.0, 19.0, 4.0, 5.0])
+            p.path(mut c, [4.0, 16.0, 9.0, 11.0, 13.0, 15.0, 15.5, 12.5, 20.0, 17.0])
+            p.arc(mut c, 15.0, 9.0, 1.4, 0.0, 360.0)
+        },
+        "quote" => {
+            for x in [0.0f32, 8.5] {
+                p.path(mut c, [10.0 + x, 7.0, 6.6 + x, 9.6, 5.5 + x, 13.0, 5.5 + x, 17.0, 10.0 + x, 17.0, 10.0 + x, 12.0, 6.0 + x, 12.0])
+            }
+        },
+        "brush" => {
+            p.path(mut c, [20.0, 4.0, 11.0, 13.0])
+            p.arc(mut c, 8.4, 16.4, 2.9, -90.0, 60.0)
+            p.path(mut c, [8.4, 13.5, 6.0, 15.2, 5.4, 18.0, 4.0, 20.0, 7.5, 20.0, 9.9, 18.9])
+        },
+        _ => {
+            p.arc(mut c, 12.0, 12.0, 3.0, 0.0, 360.0)
+            for i in 0..8u64 {
+                let a = i.to_f32() * 0.785398
+                let (x, y) = (std.f32.cos(a), std.f32.sin(a))
+                p.path(mut c, [12.0 + x * 5.5, 12.0 + y * 5.5, 12.0 + x * 8.5, 12.0 + y * 8.5])
+            }
+        },
+    }
+}

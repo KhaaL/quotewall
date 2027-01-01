@@ -1,0 +1,154 @@
+/// Decoding sources and encoding results. Encoders write pixels only, so source metadata
+/// such as EXIF location never reaches an export.
+namespace qw
+
+@derive(Copy, Eq, Show)
+pub enum SourceError { Unsupported, Malformed, TooLarge }
+
+pub fn SourceError.code(e: SourceError) -> str {
+    match e {
+        .Unsupported => "unsupported",
+        .Malformed => "malformed",
+        .TooLarge => "too_large",
+    }
+}
+
+/// Decoded pixels allowed per source image: 40 megapixels, 160 MB of RGBA.
+pub const MAX_SOURCE_PIXELS: u64 = 40_000_000
+
+priv fn source_error(e: image.Error) -> SourceError {
+    match e {
+        .Malformed => .Malformed,
+        .Unsupported => .Unsupported,
+        .PixelLimit { .. } => .TooLarge,
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct Probe {
+    pub ok: bool = false
+    pub error: str = ""
+    pub mime: str = ""
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+/// Reads the header only. Runs before anything is stored or decoded.
+pub fn probe(bytes: [u8]) -> Probe {
+    try {
+        let h = image.inspect(bytes, image.Caps { max_pixels: MAX_SOURCE_PIXELS })?
+        let turned = exif_orientation(bytes) >= 5
+        Probe { ok: true, mime: h.format.mime(), w: if turned { h.h } else { h.w }, h: if turned { h.w } else { h.h } }
+    } catch { e => Probe { error: source_error(e).code() } }
+}
+
+/// Decodes `bytes`. With `max_side` above 0 the raster is reduced to about that size.
+pub fn open_source(bytes: [u8], max_side: u32) -> Source fails { SourceError } {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS }
+    let head = image.inspect(bytes, caps) catch { e => fail source_error(e) }
+    let long = std.num.max(head.w, head.h)
+    let img = if head.format == .Jpeg && max_side > 0 && long >= max_side * 2 {
+        let eighths: u32 = if long >= max_side * 8 { 1 } else if long >= max_side * 4 { 2 } else { 4 }
+        image.jpeg_decode(bytes, caps, eighths) catch { e => fail source_error(e) }
+    } else {
+        image.decode(bytes, caps) catch { e => fail source_error(e) }
+    }
+    let side = std.num.max(img.w, img.h)
+    if max_side > 0 && side > max_side {
+        let k = max_side.to_f64() / side.to_f64()
+        let w = std.num.max((img.w.to_f64() * k + 0.5).to_u32(), 1)
+        let h = std.num.max((img.h.to_f64() * k + 0.5).to_u32(), 1)
+        img = image.resample(img, w, h, .Bilinear) catch { e => fail source_error(e) }
+    }
+    let o: u32 = if head.format == .Jpeg { exif_orientation(bytes) } else { 1 }
+    let turned = o >= 5
+    if o > 1 { img = turn(img, o) }
+    Source { img, full_w: if turned { head.h } else { head.w }, full_h: if turned { head.w } else { head.h } }
+}
+
+/// EXIF orientation 1 to 8 of a JPEG, 1 when absent or damaged.
+pub fn exif_orientation(b: [u8]) -> u32 {
+    if b.len() < 4 || b[0] != 0xff || b[1] != 0xd8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xff && b[at + 1] != 0xda {
+        let size = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        if b[at + 1] == 0xe1 && at + 18 <= b.len() && b[at + 4] == 'E' && b[at + 5] == 'x' && b[at + 6] == 'i' && b[at + 7] == 'f' {
+            return tiff_orientation(b[at + 10..])
+        }
+        at += 2 + size
+    }
+    1
+}
+
+priv fn tiff_orientation(t: [u8]) -> u32 {
+    let le = t[0] == 'I'
+    let ifd = num(t, 4, 4, le)
+    let n = num(t, ifd, 2, le)
+    for i in 0..std.num.min(n, 64) {
+        let e = ifd + 2 + i * 12
+        if num(t, e, 2, le) == 0x0112 {
+            let v = num(t, e + 8, 2, le)
+            return if v >= 1 && v <= 8 { v.to_u32() } else { 1 }
+        }
+    }
+    1
+}
+
+/// A 2 or 4 byte integer, 0 outside the slice.
+priv fn num(t: [u8], at: u64, size: u64, le: bool) -> u64 {
+    if at + size > t.len() { return 0 }
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | t[if le { at + size - 1 - i } else { at + i }].to_u64() }
+    v
+}
+
+priv fn turn(img: image.Image, o: u32) -> image.Image {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let nw: u64 = if o >= 5 { h } else { w }
+    let nh: u64 = if o >= 5 { w } else { h }
+    let px = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                8 => (w - 1 - y, x),
+                _ => (x, y),
+            }
+            let i = (y * nw + x) * 4
+            let j = (sy * w + sx) * 4
+            for c in 0..4u64 { px[i + c] = img.pixels[j + c] }
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: px }
+}
+
+/// Encodes as `png`, `jpeg` or lossless `webp`. `quality` applies to JPEG.
+pub fn encode(img: image.Image, format: str, quality: u32) -> Vec<u8> fails { image.Error } {
+    match format {
+        "png" => image.png_encode(img)?,
+        "webp" => image.webp_encode(img)?,
+        _ => image.jpeg_encode(img, std.num.clamp(quality, 40, 100))?,
+    }
+}
+
+pub fn extension(format: str) -> str { match format { "png" => "png", "webp" => "webp", _ => "jpg" } }
+pub fn mime_of(format: str) -> str { match format { "png" => "image/png", "webp" => "image/webp", _ => "image/jpeg" } }
+
+/// Letters, digits, `-`, `_` and `.`, at most 80 bytes, never empty and never hidden.
+pub fn safe_filename(name: str) -> str {
+    let out: str = ""
+    for c in name.trim().chars() {
+        let ok = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.'
+        if ok { std.text.push_scalar(mut out, c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 80 { break }
+    }
+    while out.starts_with(".") || out.starts_with("-") { out = out[1..].clone() }
+    while out.ends_with(".") || out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "quotewall" } else { out }
+}

@@ -1,0 +1,354 @@
+/// Draws a composition into an opaque RGBA raster. Preview and export call the same function.
+namespace qw
+
+/// What the editor needs to know about a finished render.
+@derive(std.Json, Eq)
+pub struct Report {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub overflow: bool = false
+    /// Export pixels per source pixel. 0 without an image.
+    pub scale: f64 = 0.0
+    /// The text block as fractions of the output.
+    pub bx: f64 = 0.0
+    pub by: f64 = 0.0
+    pub bw: f64 = 0.0
+    pub bh: f64 = 0.0
+    /// The space the text block moves in, as fractions of the output.
+    pub ax: f64 = 0.0
+    pub ay: f64 = 0.0
+    pub aw: f64 = 1.0
+    pub ah: f64 = 1.0
+}
+
+/// A decoded source. `full_w`/`full_h` are its size before any preview downscaling.
+pub struct Source {
+    pub img: image.Image
+    pub full_w: u32
+    pub full_h: u32
+}
+
+pub fn render(c: Composition, src: Option<Source>, w: u32, h: u32) -> (image.Image, Report) needs { Glyphs } fails { image.Error } {
+    let s = c.style.clone()
+    let unit = std.num.min(w, h).to_f64() / 1000.0
+    let out = image.Image { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255) }
+    let rep = Report { w: s.width, h: s.height }
+    let has_image = src.is_some() && c.backdrop.kind == "image"
+    if !has_image || s.fit != "fill" { fill_backdrop(mut out, c.backdrop) }
+    if src is .Some(im) && c.backdrop.kind == "image" {
+        let (fw, fh) = nominal(c, im)
+        let p = place(s, fw, fh, w, h, s.width)
+        rep.scale = p.scale
+        draw_source(mut out, im.img, fw, fh, p)?
+    }
+    if s.blur > 0.0 { blur_image(mut out, (s.blur * unit * 0.5).to_u32()) }
+    adjust(mut out, s)
+    let layout = lay_out(c, w, h)
+    if !layout.lines.is_empty() {
+        if s.auto_contrast { s = readable(s, tone_behind(out, layout)) }
+        // Automatic contrast can add a box, whose padding changes the layout.
+        let shown = Composition { style: s.clone(), quote: c.quote.clone(), author: c.author.clone() }
+        layout = lay_out(shown, w, h)
+        draw_text(mut out, s, layout, unit)
+    }
+    if c.credit_on_image && has_image { if c.wallpaper is .Some(wp) { draw_credit(mut out, wp.credit(), unit) } }
+    let a = text_area(s, w, h)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    rep.overflow = layout.overflow
+    rep.bx = layout.x / fw
+    rep.by = layout.y / fh
+    rep.bw = layout.w / fw
+    rep.bh = layout.h / fh
+    rep.ax = a.x / fw
+    rep.ay = a.y / fh
+    rep.aw = a.w / fw
+    rep.ah = a.h / fh
+    (out, rep)
+}
+
+/// The original's size when `src` is a smaller copy of it, so framing and the enlargement
+/// warning do not depend on which copy was loaded.
+priv fn nominal(c: Composition, src: Source) -> (u32, u32) {
+    if c.wallpaper is .Some(w) {
+        if w.width > src.full_w && src.full_w > 0 && src.full_h > 0 {
+            let want = w.height.to_f64() * src.full_w.to_f64() / w.width.to_f64()
+            if (want - src.full_h.to_f64()).abs() <= 2.0 + want * 0.01 { return (w.width, w.height) }
+        }
+    }
+    (src.full_w, src.full_h)
+}
+
+priv fn rgb(s: str) -> (u32, u32, u32) {
+    let v = parse_color(s) ?? 0
+    (v >> 16, v >> 8 & 255, v & 255)
+}
+
+priv fn fill_backdrop(mut out: image.Image, b: Backdrop) {
+    let from = rgb(b.from)
+    let to: (u32, u32, u32) = if b.kind == "gradient" { rgb(b.to) } else { from }
+    // An image that does not cover the output sits on the first color.
+    if b.kind == "image" { to = from }
+    let rad = b.angle * std.f64.PI / 180.0
+    let ux = 0.0 - rad.sin()
+    let uy = rad.cos()
+    let w = out.w.to_f64()
+    let h = out.h.to_f64()
+    let span = std.f64.max((w * ux).abs() + (h * uy).abs(), 1.0)
+    let i: u64 = 0
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let t = bound(((x.to_f64() - w / 2.0) * ux + (y.to_f64() - h / 2.0) * uy) / span + 0.5, 0.0, 1.0)
+            // Ordered dither hides banding in smooth gradients.
+            let d = ((x * 7 + y * 13) % 16).to_f64() / 16.0
+            out.pixels[i] = mix(from.0, to.0, t, d)
+            out.pixels[i + 1] = mix(from.1, to.1, t, d)
+            out.pixels[i + 2] = mix(from.2, to.2, t, d)
+            i += 4
+        }
+    }
+}
+
+@inline
+priv fn mix(a: u32, b: u32, t: f64, d: f64) -> u8 { (a.to_f64() + (b.to_f64() - a.to_f64()) * t + d).to_u8() }
+
+priv fn draw_source(mut out: image.Image, img: image.Image, full_w: u32, full_h: u32, p: Placement) fails { image.Error } {
+    // The raster can be smaller than the nominal source, so map the rectangle onto it.
+    let kx = img.w.to_f64() / full_w.to_f64()
+    let ky = img.h.to_f64() / full_h.to_f64()
+    let x0 = std.num.min((p.sx * kx).to_u32(), img.w - 1)
+    let y0 = std.num.min((p.sy * ky).to_u32(), img.h - 1)
+    let cw = std.num.clamp((p.sw * kx + 0.5).to_u32(), 1, img.w - x0)
+    let ch = std.num.clamp((p.sh * ky + 0.5).to_u32(), 1, img.h - y0)
+    let whole = cw == img.w && ch == img.h
+    let scaled = if whole {
+        image.resample(img, p.dw, p.dh, .Bicubic)?
+    } else {
+        let cut = image.Image { w: cw, h: ch, pixels: Vec.with_capacity(cw.to_u64() * ch.to_u64() * 4) }
+        for y in 0..ch {
+            let at = ((y0 + y).to_u64() * img.w.to_u64() + x0.to_u64()) * 4
+            cut.pixels.push_bytes(img.pixels.view_of()[at..at + cw.to_u64() * 4])
+        }
+        image.resample(cut, p.dw, p.dh, .Bicubic)?
+    }
+    let ow = out.w.to_i64()
+    let oh = out.h.to_i64()
+    for y in 0..p.dh {
+        let ty = p.dy + y.to_i64()
+        if ty < 0 || ty >= oh { continue }
+        for x in 0..p.dw {
+            let tx = p.dx + x.to_i64()
+            if tx < 0 || tx >= ow { continue }
+            let i = (ty * ow + tx).to_u64() * 4
+            let j = (y.to_u64() * p.dw.to_u64() + x.to_u64()) * 4
+            let a = scaled.pixels[j + 3].to_u32()
+            if a == 255 {
+                out.pixels[i] = scaled.pixels[j]
+                out.pixels[i + 1] = scaled.pixels[j + 1]
+                out.pixels[i + 2] = scaled.pixels[j + 2]
+            } else {
+                over(mut out.pixels, i, (scaled.pixels[j].to_u32(), scaled.pixels[j + 1].to_u32(), scaled.pixels[j + 2].to_u32()), a)
+            }
+        }
+    }
+}
+
+/// Blends an opaque color at coverage `a` (0 to 255).
+@inline
+priv fn over(mut px: Vec<u8>, i: u64, c: (u32, u32, u32), a: u32) {
+    if a == 0 { return }
+    let inv = 255 - a
+    px[i] = ((c.0 * a + px[i].to_u32() * inv + 127) / 255).to_u8()
+    px[i + 1] = ((c.1 * a + px[i + 1].to_u32() * inv + 127) / 255).to_u8()
+    px[i + 2] = ((c.2 * a + px[i + 2].to_u32() * inv + 127) / 255).to_u8()
+}
+
+/// Color adjustments and overlays, in one pass over the raster.
+priv fn adjust(mut out: image.Image, s: Style) {
+    let toned = s.brightness != 0.0 || s.contrast != 0.0
+    let sat: f64 = if s.grayscale { 0.0 } else { 1.0 + s.saturation }
+    let shaded = s.vignette > 0.0 || s.shade > 0.0
+    if !toned && sat == 1.0 && s.darken == 0.0 && s.lighten == 0.0 && !shaded { return }
+    // Brightness, contrast and the flat overlays depend on one channel value: one table.
+    let lut: Vec<f64> = Vec.with_capacity(256)
+    let gain: f64 = if s.contrast >= 0.0 { 1.0 + s.contrast * 2.0 } else { 1.0 + s.contrast }
+    for i in 0..256u64 {
+        let v = (i.to_f64() - 127.5) * gain + 127.5 + s.brightness * 128.0
+        v = bound(v, 0.0, 255.0) * (1.0 - s.darken)
+        lut.push(v + (255.0 - v) * s.lighten)
+    }
+    let cx = out.w.to_f64() / 2.0
+    let cy = out.h.to_f64() / 2.0
+    let fh = out.h.to_f64()
+    let i: u64 = 0
+    for y in 0..out.h {
+        let ny = (y.to_f64() - cy) / cy
+        let up = bound((y.to_f64() / fh - 0.35) / 0.65, 0.0, 1.0)
+        let row = 1.0 - s.shade * up * up * (3.0 - 2.0 * up) * 0.9
+        for x in 0..out.w {
+            let r = lut[out.pixels[i]]
+            let g = lut[out.pixels[i + 1]]
+            let b = lut[out.pixels[i + 2]]
+            if sat != 1.0 {
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                r = l + (r - l) * sat
+                g = l + (g - l) * sat
+                b = l + (b - l) * sat
+            }
+            if shaded {
+                let nx = (x.to_f64() - cx) / cx
+                let d = bound((nx * nx + ny * ny - 0.4) / 1.6, 0.0, 1.0)
+                let m = row * (1.0 - s.vignette * d)
+                r *= m
+                g *= m
+                b *= m
+            }
+            // Float to integer conversion saturates at 0 and 255.
+            out.pixels[i] = (r + 0.5).to_u8()
+            out.pixels[i + 1] = (g + 0.5).to_u8()
+            out.pixels[i + 2] = (b + 0.5).to_u8()
+            i += 4
+        }
+    }
+}
+
+/// Three box blurs approximate a Gaussian.
+priv fn blur_image(mut out: image.Image, radius: u32) {
+    if radius == 0 { return }
+    for _ in 0..3u64 {
+        box_pass(mut out.pixels, out.w.to_u64(), out.h.to_u64(), 4, out.w.to_u64() * 4, radius.to_u64(), 3)
+        box_pass(mut out.pixels, out.h.to_u64(), out.w.to_u64(), out.w.to_u64() * 4, 4, radius.to_u64(), 3)
+    }
+}
+
+/// One box pass over `lines` runs of `n` samples. `step` separates samples, `next` runs.
+priv fn box_pass(mut px: Vec<u8>, n: u64, lines: u64, step: u64, next: u64, radius: u64, channels: u64) {
+    let r = std.num.min(radius, n - 1)
+    if r == 0 { return }
+    let div = (r * 2 + 1).to_u32()
+    let row: Vec<u8> = Vec.filled<u8>(n, 0)
+    for l in 0..lines {
+        for c in 0..channels {
+            let base = l * next + c
+            for i in 0..n { row[i] = px[base + i * step] }
+            let sum: u32 = row[0].to_u32() * (r.to_u32() + 1)
+            for i in 1..r + 1 { sum += row[i].to_u32() }
+            for i in 0..n {
+                px[base + i * step] = ((sum + div / 2) / div).to_u8()
+                let add = row[std.num.min(i + r + 1, n - 1)].to_u32()
+                let drop = row[if i > r { i - r } else { 0 }].to_u32()
+                sum = sum + add - drop
+            }
+        }
+    }
+}
+
+/// An 8-bit coverage mask positioned on the output.
+struct Mask {
+    x: i64
+    y: i64
+    w: u32
+    h: u32
+    data: Vec<u8>
+}
+
+/// Coverage of the quote or author lines, padded for strokes and blur and clipped to the output.
+priv fn glyph_mask(out: image.Image, l: Layout, font: Font, author: bool, stroke: f64, pad: f64) -> Option<Mask> needs { Glyphs } {
+    let extra = pad + font.size * 0.5
+    let x0 = bound((l.x - extra).floor(), 0.0, out.w.to_f64())
+    let y0 = bound((l.y - extra).floor(), 0.0, out.h.to_f64())
+    let x1 = bound((l.x + l.w + extra).ceil(), 0.0, out.w.to_f64())
+    let y1 = bound((l.y + l.h + extra).ceil(), 0.0, out.h.to_f64())
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 { return .None }
+    let w = (x1 - x0).to_u32()
+    let h = (y1 - y0).to_u32()
+    Glyphs.begin(w, h)
+    let any = false
+    for line in l.lines {
+        if line.author == author && !line.text.is_empty() {
+            Glyphs.line(font, line.text, line.x - x0, line.baseline - y0, stroke)
+            any = true
+        }
+    }
+    if !any { return .None }
+    let data = Vec.filled<u8>(w.to_u64() * h.to_u64(), 0)
+    Glyphs.take(mut data)
+    .Some(Mask { x: x0.to_i64(), y: y0.to_i64(), w, h, data })
+}
+
+priv fn stamp(mut out: image.Image, m: Mask, color: (u32, u32, u32), opacity: f64, dy: i64) {
+    let k = (bound(opacity, 0.0, 1.0) * 256.0).to_u32()
+    if k == 0 { return }
+    for y in 0..m.h {
+        let ty = m.y + y.to_i64() + dy
+        if ty < 0 || ty >= out.h.to_i64() { continue }
+        let i = (ty.to_u64() * out.w.to_u64() + m.x.to_u64()) * 4
+        let j = y.to_u64() * m.w.to_u64()
+        for x in 0..m.w.to_u64() {
+            let a = m.data[j + x].to_u32()
+            if a != 0 { over(mut out.pixels, i + x * 4, color, a * k >> 8) }
+        }
+    }
+}
+
+priv fn draw_text(mut out: image.Image, s: Style, l: Layout, unit: f64) needs { Glyphs } {
+    if s.box_opacity > 0.0 { draw_box(mut out, l, rgb(s.box_color), s.box_opacity, s.box_radius * unit) }
+    for author in [false, true] {
+        let t = if author { s.author } else { s.text }
+        let font = t.font(unit)
+        let ink = t.opacity
+        if s.shadow > 0.0 {
+            let r = std.f64.max(font.size * 0.09, 1.0)
+            if glyph_mask(out, l, font, author, s.outline * unit * 2.0, r * 4.0) is .Some(m) {
+                for _ in 0..2u64 {
+                    box_pass(mut m.data, m.w.to_u64(), m.h.to_u64(), 1, m.w.to_u64(), r.to_u64(), 1)
+                    box_pass(mut m.data, m.h.to_u64(), m.w.to_u64(), m.w.to_u64(), 1, r.to_u64(), 1)
+                }
+                // Blurring thins the glyphs. The gain restores a visible shadow.
+                for v in mut m.data { v = std.num.min(v.to_u32() * 7 / 4, 255).to_u8() }
+                stamp(mut out, m, rgb(s.shadow_color), s.shadow * ink, (font.size * 0.04).to_i64())
+            }
+        }
+        if s.outline > 0.0 {
+            if glyph_mask(out, l, font, author, s.outline * unit * 2.0, s.outline * unit) is .Some(m) {
+                stamp(mut out, m, rgb(s.outline_color), ink, 0)
+            }
+        }
+        if glyph_mask(out, l, font, author, 0.0, 0.0) is .Some(m) { stamp(mut out, m, rgb(t.color), ink, 0) }
+    }
+}
+
+/// An antialiased rounded rectangle behind the text block.
+priv fn draw_box(mut out: image.Image, l: Layout, color: (u32, u32, u32), opacity: f64, radius: f64) {
+    let r = std.f64.min(radius, std.f64.min(l.w, l.h) / 2.0)
+    let cx = l.x + l.w / 2.0
+    let cy = l.y + l.h / 2.0
+    let hx = l.w / 2.0 - r
+    let hy = l.h / 2.0 - r
+    let x0 = bound(l.x.floor(), 0.0, out.w.to_f64()).to_u64()
+    let x1 = bound((l.x + l.w).ceil(), 0.0, out.w.to_f64()).to_u64()
+    let y0 = bound(l.y.floor(), 0.0, out.h.to_f64()).to_u64()
+    let y1 = bound((l.y + l.h).ceil(), 0.0, out.h.to_f64()).to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = std.f64.max((x.to_f64() + 0.5 - cx).abs() - hx, 0.0)
+            let dy = std.f64.max((y.to_f64() + 0.5 - cy).abs() - hy, 0.0)
+            let cover = bound(r - (dx * dx + dy * dy).sqrt() + 0.5, 0.0, 1.0)
+            over(mut out.pixels, (y * out.w.to_u64() + x) * 4, color, (cover * opacity * 255.0).to_u32())
+        }
+    }
+}
+
+/// The license credit, small, at the bottom left, over its own shadow.
+priv fn draw_credit(mut out: image.Image, text: str, unit: f64) needs { Glyphs } {
+    let font = Font { family: "Inter", weight: 400, italic: false, size: std.f64.max(15.0 * unit, 6.0), spacing: 0.0 }
+    let pad = 14.0 * unit
+    let rows = wrap(text, font, out.w.to_f64() - pad * 2.0)
+    let step = font.size * 1.3
+    let l = Layout { x: pad, y: out.h.to_f64() - pad - step * rows.len().to_f64(), w: out.w.to_f64() - pad * 2.0, h: step * rows.len().to_f64() }
+    for i in 0..rows.len() {
+        l.lines.push(Line { text: rows[i].clone(), x: pad, baseline: l.y + step * i.to_f64() + font.size, author: false })
+    }
+    if glyph_mask(out, l, font, false, font.size * 0.25, 2.0) is .Some(m) { stamp(mut out, m, (0, 0, 0), 0.55, 0) }
+    if glyph_mask(out, l, font, false, 0.0, 0.0) is .Some(m) { stamp(mut out, m, (255, 255, 255), 0.9, 0) }
+}

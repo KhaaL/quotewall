@@ -1,0 +1,141 @@
+/// Settings, custom sources, and the backup file.
+namespace qw
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    /// `system`, `light` or `dark`.
+    pub theme: str = "system"
+    pub wikiquote_enabled: bool = true
+    /// `png`, `jpeg` or `webp`.
+    pub format: str = "jpeg"
+    pub quality: u32 = 92
+    pub max_megapixels: u32 = DEFAULT_MAX_MEGAPIXELS
+    /// Collection id for new quotes.
+    pub collection: str = ""
+    /// Source for random wallpapers: `all`, `favorites` or `repo:ID`.
+    pub random_wallpaper: str = "all"
+    /// Source for random quotes: `mine`, narrowed by `random_filter`, or `repo:ID`.
+    pub random_quote: str = "mine"
+    pub random_filter: QuoteFilter = QuoteFilter {}
+}
+
+pub fn Settings.normalized(s: Settings) -> Settings {
+    let n = s.clone()
+    n.theme = one_of(s.theme, ["system", "light", "dark"], "system")
+    n.format = one_of(s.format, ["png", "jpeg", "webp"], "jpeg")
+    n.quality = std.num.clamp(s.quality, 40, 100)
+    n.max_megapixels = std.num.clamp(s.max_megapixels, 4, 60)
+    // Two sources offered before 0.17.0.
+    n.random_wallpaper = match s.random_wallpaper { "offline" => "favorites", "results" => "all", _ => s.random_wallpaper.clone() }
+    n
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum RepoKind { Wallpapers, Quotes }
+
+/// A user-added collection and its last successful content. `url` is an HTTPS address, or
+/// `file:NAME` for a quote file that was read from the phone, `content:` for a folder of images, or `app:` for content of the app. A Mastodon account is stored as the
+/// address of its profile page.
+@derive(std.Json, Eq)
+pub struct Repo {
+    pub id: str
+    pub kind: RepoKind
+    pub url: str
+    pub name: str = ""
+    pub enabled: bool = true
+    /// Mastodon only: quotes come from image descriptions instead of the posts' own text.
+    pub alt_text: bool = false
+    /// Mastodon only: a quote ends where one of these phrases begins. Semicolons separate them.
+    pub cut: str = ""
+    pub refreshed: u64 = 0
+    /// Why the last refresh failed. The previous items stay.
+    pub error: str = ""
+    pub wallpapers: Vec<Wallpaper> = []
+    pub quotes: Vec<Quote> = []
+}
+
+/// A folder on this phone. Its images stay where they are.
+pub fn Repo.is_folder(r: Repo) -> bool { r.kind == .Wallpapers && r.url.starts_with("content:") }
+
+/// Content that comes with the app. It can be switched off, but not removed or read again.
+pub fn Repo.is_included(r: Repo) -> bool { r.url is "app:classics" | "app:wallpapers" }
+
+pub fn Repo.is_file(r: Repo) -> bool { r.kind == .Quotes && r.url.starts_with("file:") }
+
+/// The Mastodon account this source reads, if it is one.
+pub fn Repo.handle(r: Repo) -> Option<Handle> { if r.kind == .Quotes { read_handle(r.url) } else { .None } }
+
+/// What the source lists show as the origin.
+pub fn Repo.origin(r: Repo) -> str {
+    if r.handle() is .Some(h) { return h.text() }
+    if r.is_folder() { return "a folder on this phone" }
+    if r.is_file() { "file ${r.url[5..]}" } else { r.url.clone() }
+}
+
+pub const BACKUP_SCHEMA: u32 = 1
+
+@derive(std.Json, Eq)
+pub struct Backup {
+    pub app: str = "quotewall"
+    pub schemaVersion: u32 = BACKUP_SCHEMA
+    pub created: str = ""
+    pub book: Book = Book {}
+    pub library: Library = Library {}
+    pub repos: Vec<Repo> = []
+    pub settings: Settings = Settings {}
+    pub saved: Vec<Saved> = []
+}
+
+/// Decodes and validates a backup without touching current data.
+pub fn read_backup(body: str) -> Backup fails { ImportError } {
+    // `app` defaults to "quotewall" on decode, so its presence is checked on its own.
+    let app = std.json.Cursor.new(body).str_or("app", "") catch { _ => fail .Malformed }
+    if app != "quotewall" { fail .Malformed }
+    let v = std.json.Cursor.new(body).u64_or("schemaVersion", 0) catch { _ => fail .Malformed }
+    if v > BACKUP_SCHEMA.to_u64() { fail .Version }
+    let b = std.json.decode<Backup>(body) catch { _ => fail .Malformed }
+    b.settings = b.settings.normalized()
+    b.library.items.retain { f => !f.wallpaper.on_phone() }
+    b.saved = [s.portable() for s in b.saved]
+    // Image files are not part of a backup, so nothing in it is offline yet.
+    for f in mut b.library.items {
+        f.copy = .Remote
+        f.bytes = 0
+    }
+    b.repos.retain { r => secure_url(r.url) || r.is_file() || r.is_included() }
+    b
+}
+
+/// The user's portable data.
+@derive(Eq)
+pub struct UserData {
+    pub book: Book = Book {}
+    pub library: Library = Library {}
+    pub repos: Vec<Repo> = []
+    /// The newest first.
+    pub saved: Vec<Saved> = []
+}
+
+/// Adds what is missing. Existing items win over the backup.
+pub fn merge_backup(mut into: UserData, b: Backup) {
+    for c in b.book.collections { if !into.book.has_collection(c.id) { into.book.collections.push(c.clone()) } }
+    for q in b.book.quotes {
+        if !into.book.find(q.id).is_some() && !(try check_text(q.text)).is_err() { into.book.quotes.push(q.clone()) }
+    }
+    for f in b.library.items { if !into.library.has(f.wallpaper.id) { into.library.items.push(f.clone()) } }
+    for r in b.repos { if !into.repos.find_index({ x => x.url == r.url }).is_some() { into.repos.push(r.clone()) } }
+    for s in b.saved { if !into.saved.find_index({ x => x.id == s.id }).is_some() { into.saved.push(s.clone()) } }
+}
+
+/// HTTPS, or HTTP on this machine for development.
+pub fn secure_url(s: str) -> bool {
+    let u = std.url.parse(s) catch { _ => return false }
+    if !u.userinfo.is_empty() || u.host.is_empty() { return false }
+    u.scheme == "https" || u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1")
+}
+
+/// `url` when it is safe to link to or fetch, otherwise empty.
+pub fn safe_url(s: str) -> str {
+    let full: str = if s.starts_with("//") { "https:$s" } else { s.clone() }
+    if secure_url(full) { full } else { "" }
+}

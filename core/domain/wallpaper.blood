@@ -1,0 +1,210 @@
+/// Wallpapers, their licenses and favorites.
+namespace qw
+
+@derive(std.Json, Eq)
+pub struct Wallpaper {
+    /// `provider:pid`. Stable even when image URLs change.
+    pub id: str = ""
+    pub provider: str = ""
+    pub pid: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub thumb: str = ""
+    pub preview: str = ""
+    pub original: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub mime: str = ""
+    pub author: str = ""
+    pub author_url: str = ""
+    pub source_url: str = ""
+    pub license: str = ""
+    pub license_url: str = ""
+    pub attribution: str = ""
+    pub tags: Vec<str> = []
+    pub categories: Vec<str> = []
+    pub retrieved: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Orientation { Portrait, Landscape, Square }
+
+/// Within 5% of equal sides counts as square.
+pub fn orientation(w: u32, h: u32) -> Orientation {
+    let a = w.to_u64() * 100
+    let b = h.to_u64() * 100
+    if a * 100 > b * 105 { .Landscape } else if b * 100 > a * 105 { .Portrait } else { .Square }
+}
+
+/// Whether `w` by `h` passes the filter `any`, `portrait`, `landscape` or `square`.
+pub fn orientation_ok(filter: str, w: u32, h: u32) -> bool {
+    // Some sources do not tell the size.
+    if w == 0 || h == 0 { return filter == "any" }
+    match orientation(w, h) {
+        .Portrait => filter == "any" || filter == "portrait",
+        .Landscape => filter == "any" || filter == "landscape",
+        .Square => filter == "any" || filter == "square",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum License {
+    PublicDomain
+    Cc0
+    CcBy
+    CcBySa
+    /// The user's own image, or one they said they may use.
+    Own
+    /// Unknown, non-commercial, no-derivatives, or a license this app cannot satisfy.
+    Unsupported
+}
+
+/// Classifies SPDX identifiers and short names. Anything unrecognized is
+/// `.Unsupported`, so an unclear license is never treated as free.
+pub fn License.parse(raw: str) -> License {
+    let s = std.text.replace(std.text.lower(raw.trim()), " ", "-")
+    if s.contains("-nc") || s.contains("-nd") || s.contains("noncommercial") || s.contains("noderiv") {
+        return .Unsupported
+    }
+    if s == "own" || s == "licenseref-own" { return .Own }
+    if s.starts_with("cc0") || s.starts_with("cc-zero") { return .Cc0 }
+    if s.starts_with("cc-by-sa") { return .CcBySa }
+    if s == "cc-by" || s.starts_with("cc-by-") { return .CcBy }
+    if s == "pd" || s.starts_with("pd-") || s.starts_with("public-domain") || s.starts_with("cc-pdm") {
+        return .PublicDomain
+    }
+    .Unsupported
+}
+
+pub fn License.usable(l: License) -> bool { l != .Unsupported }
+
+/// Whether the license requires naming the author with the result.
+pub fn License.needs_credit(l: License) -> bool { l is .CcBy | .CcBySa }
+
+pub fn License.label(l: License) -> str {
+    match l {
+        .PublicDomain => "Public domain",
+        .Cc0 => "CC0",
+        .CcBy => "CC BY",
+        .CcBySa => "CC BY-SA",
+        .Own => "Your own image",
+        .Unsupported => "Unsupported license",
+    }
+}
+
+/// The image exists only on this phone: a picked file, or one in a folder.
+pub fn Wallpaper.on_phone(w: Wallpaper) -> bool { w.provider == "local" || w.original.starts_with("content:") }
+
+/// How the address of an image inside the app begins. A file name follows.
+pub const BUILT_IN: str = "app:wallpapers/"
+
+/// The image comes with the app, so it needs no network and no stored copy, and every phone has it.
+pub fn Wallpaper.built_in(w: Wallpaper) -> bool { w.original.starts_with(BUILT_IN) }
+
+/// Added by itself, from a file or a web address. Removing it from the favorites deletes it.
+pub fn Wallpaper.single(w: Wallpaper) -> bool { w.provider is "local" | "web" }
+
+/// The address to compose from at `want` pixels of source width. Favorites from the search services of
+/// earlier versions keep a scaled copy in `preview`, because those servers limit requests for originals.
+pub fn Wallpaper.source_for(w: Wallpaper, want: u32) -> str {
+    let scaled = w.provider is "commons" | "openverse" && want <= 1280 && !w.preview.is_empty()
+    if scaled { w.preview.clone() } else { w.original.clone() }
+}
+
+pub fn Wallpaper.terms(w: Wallpaper) -> License { License.parse(w.license) }
+
+/// The credit line that must travel with an exported image.
+pub fn Wallpaper.credit(w: Wallpaper) -> str {
+    if !w.attribution.is_empty() { return w.attribution.clone() }
+    let by: str = if w.author.is_empty() { "Unknown author" } else { w.author.clone() }
+    let title: str = if w.title.is_empty() { "Untitled" } else { w.title.clone() }
+    "\"$title\" by $by, ${w.license}"
+}
+
+pub fn Wallpaper.matches(w: Wallpaper, query: str) -> bool {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return true }
+    if std.text.lower(w.title).contains(q) || std.text.lower(w.author).contains(q) { return true }
+    for t in w.tags { if std.text.lower(t).contains(q) { return true } }
+    for c in w.categories { if std.text.lower(c).contains(q) { return true } }
+    std.text.lower(w.description).contains(q)
+}
+
+/// Local copy of a favorite.
+@derive(Copy, Eq, std.Json)
+pub enum LocalCopy { Remote, Pending, Downloading, Offline, Failed, Unavailable }
+
+/// A download that is under way or went wrong. The other states are normal and get no label in lists.
+pub fn LocalCopy.needs_notice(c: LocalCopy) -> bool { !(c is .Remote | .Offline) }
+
+pub fn LocalCopy.label(c: LocalCopy) -> str {
+    match c {
+        .Remote => "Not downloaded",
+        .Pending => "Download pending",
+        .Downloading => "Downloading",
+        .Offline => "Available offline",
+        .Failed => "Download failed",
+        .Unavailable => "Source unavailable",
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct Favorite {
+    pub wallpaper: Wallpaper
+    pub added: u64 = 0
+    pub copy: LocalCopy = .Remote
+    pub bytes: u64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Library { pub items: Vec<Favorite> = [] }
+
+pub fn Library.find(l: Library, id: str) -> Option<u64> { l.items.find_index({ f => f.wallpaper.id == id }) }
+pub fn Library.has(l: Library, id: str) -> bool { l.find(id).is_some() }
+
+/// Adds a favorite. Adding one that exists changes nothing and answers `false`.
+pub fn Library.add(mut l: Library, w: Wallpaper, now: u64) -> bool {
+    if l.has(w.id) { return false }
+    l.items.push(Favorite { wallpaper: w.clone(), added: now })
+    true
+}
+
+pub fn Library.remove(mut l: Library, id: str) -> bool {
+    let n = l.items.len()
+    l.items.retain { f => f.wallpaper.id != id }
+    l.items.len() != n
+}
+
+pub fn Library.set_copy(mut l: Library, id: str, copy: LocalCopy, bytes: u64, error: str) -> bool {
+    let .Some(i) = l.find(id) else { return false }
+    l.items[i].copy = copy
+    l.items[i].bytes = bytes
+    l.items[i].error = error.clone()
+    true
+}
+
+/// `(count, bytes)` of offline copies.
+pub fn Library.usage(l: Library) -> (u64, u64) {
+    let n: u64 = 0
+    let b: u64 = 0
+    for f in l.items { if f.copy == .Offline {
+        n += 1
+        b += f.bytes
+    } }
+    (n, b)
+}
+
+/// Indexes of the favorites that pass the filters, the newest first.
+pub fn Library.select(l: Library, query: str, orient: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..l.items.len() {
+        let w = l.items[i].wallpaper.clone()
+        if orientation_ok(orient, w.width, w.height) && w.matches(query) { out.push(i) }
+    }
+    out.sort_by { a, b =>
+        if l.items.get_view(a) is .Some(p) { if l.items.get_view(b) is .Some(q) { return q.added.cmp(p.added) } }
+        .Equal
+    }
+    out
+}

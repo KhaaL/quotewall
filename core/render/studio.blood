@@ -1,0 +1,94 @@
+/// One drawing session: a decoded source, the last render and the bytes a host reads back.
+/// `native/android/draw.blood` exports these steps to Java.
+namespace qw
+
+pub struct Studio {
+    pub source: Option<Source> = .None
+    pub image: Option<image.Image> = .None
+    /// The JSON `Report` of the last render.
+    pub report: str = ""
+    pub out: Vec<u8> = []
+}
+
+pub const DRAW_OK: i32 = 0
+pub const DRAW_UNSUPPORTED: i32 = 1
+pub const DRAW_MALFORMED: i32 = 2
+pub const DRAW_TOO_LARGE: i32 = 3
+pub const DRAW_BAD_SPEC: i32 = 4
+
+/// Decodes a source image, reduced to `max_side` when that is above 0. Empty bytes clear it.
+pub fn Studio.load(mut s: Studio, bytes: [u8], max_side: u32) -> i32 {
+    s.source = .None
+    if bytes.len() == 0 { return DRAW_OK }
+    let src = open_source(bytes, max_side) catch {
+        SourceError.Unsupported => return DRAW_UNSUPPORTED,
+        SourceError.Malformed => return DRAW_MALFORMED,
+        SourceError.TooLarge => return DRAW_TOO_LARGE,
+    }
+    s.source = .Some(src)
+    DRAW_OK
+}
+
+/// Draws the composition in the JSON `spec`. Zero `w` and `h` mean the full output size.
+pub fn Studio.paint(mut s: Studio, spec: [u8], w: u32, h: u32) -> i32 needs { Glyphs } {
+    s.image = .None
+    let c = std.json.decode_bytes<Composition>(spec) catch { _ => return DRAW_BAD_SPEC }
+    c.style = c.style.normalized(60)
+    c.backdrop = c.backdrop.normalized()
+    let ow: u32 = if w == 0 { c.style.width } else { w }
+    let oh: u32 = if h == 0 { c.style.height } else { h }
+    match (try render(c, s.source, ow, oh)) {
+        .Ok(r) => {
+            let (img, rep) = move r
+            s.report = std.json.encode(rep)
+            s.image = .Some(img)
+            DRAW_OK
+        },
+        .Err(_) => DRAW_TOO_LARGE,
+    }
+}
+
+/// Encodes the last render: format 0 JPEG, 1 PNG, 2 WebP. Releases the source and the raster
+/// afterwards. Returns the byte count, 0 on failure.
+pub fn Studio.encode(mut s: Studio, format: u32, quality: u32) -> u64 {
+    s.source = .None
+    s.out = []
+    let name: str = match format { 1 => "png", 2 => "webp", _ => "jpeg" }
+    if s.image is .Some(img) { s.out = encode(img, name, quality) ?? [] }
+    s.image = .None
+    s.out.len()
+}
+
+/// A JPEG thumbnail at most `side` pixels long. Empty when the image cannot be decoded.
+pub fn Studio.thumb(mut s: Studio, bytes: [u8], side: u32) -> u64 {
+    s.out = []
+    if (try open_source(bytes, side)).ok() is .Some(src) { s.out = encode(src.img, "jpeg", 80) ?? [] }
+    s.out.len()
+}
+
+/// Straight RGBA for a `w` by `h` box. `fill` covers the box and cuts the overhang evenly;
+/// otherwise the whole image fits inside, and the box shrinks to its shape. Returns the size,
+/// `(0, 0)` when the image cannot be decoded.
+pub fn Studio.tile(mut s: Studio, bytes: [u8], w: u32, h: u32, fill: bool) -> (u32, u32) {
+    s.out = []
+    if w == 0 || h == 0 { return (0, 0) }
+    let .Some(head) = (try open_source(bytes, std.num.max(w, h) * 2)).ok() else { return (0, 0) }
+    let img = move head.img
+    let kx = w.to_f64() / img.w.to_f64()
+    let ky = h.to_f64() / img.h.to_f64()
+    let k = if fill { std.num.max(kx, ky) } else { std.num.min(kx, ky) }
+    let sw = std.num.max((img.w.to_f64() * k + 0.5).to_u32(), 1)
+    let sh = std.num.max((img.h.to_f64() * k + 0.5).to_u32(), 1)
+    if sw != img.w || sh != img.h { img = image.resample(img, sw, sh, .Bilinear) catch { _ => return (0, 0) } }
+    let bw = std.num.min(w, sw)
+    let bh = std.num.min(h, sh)
+    let left = ((sw - bw) / 2).to_u64()
+    let top = ((sh - bh) / 2).to_u64()
+    let out = Vec.with_capacity<u8>(bw.to_u64() * bh.to_u64() * 4)
+    for y in 0..bh.to_u64() {
+        let at = ((top + y) * sw.to_u64() + left) * 4
+        for i in at..at + bw.to_u64() * 4 { out.push(img.pixels[i]) }
+    }
+    s.out = move out
+    (bw, bh)
+}

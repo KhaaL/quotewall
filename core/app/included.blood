@@ -1,0 +1,79 @@
+/// The quotes and wallpapers that come with the app. The host hands the files over at every start.
+namespace qw
+
+const CLASSICS: str = "classics"
+const SAMPLES: str = "wallpapers"
+
+/// Reads a file of quotes for source `id`.
+pub fn read_included(id: str, body: str) -> Vec<Quote> {
+    let rows = read_quotes("included.json", body) catch { _ => return [] }
+    let out: Vec<Quote> = []
+    for r in rows {
+        if (try check_text(r.text)).is_err() { continue }
+        out.push(Quote {
+            id: "repo-$id:item-${out.len()}", text: clean_text(r.text), author: r.author.trim(), source: r.source.clone(),
+            url: safe_url(r.url), language: r.language.clone(), tags: r.tags.clone(),
+        })
+    }
+    out
+}
+
+/// Reads the list of sample wallpapers. The files lie in the app, under the same names as in `examples/wallpapers`.
+pub fn read_samples(body: str) -> Vec<Wallpaper> {
+    // The reader of image lists wants a server. Only the file names of its addresses are kept.
+    let r = Repo { id: SAMPLES.clone(), kind: .Wallpapers, url: "https://localhost/wallpapers.json" }
+    if (try read_wallpapers(mut r, body, 0)).is_err() { return [] }
+    for w in mut r.wallpapers {
+        let parts = w.original.split("/")
+        w.original = "$BUILT_IN${parts[parts.len() - 1]}"
+        w.thumb = w.original.clone()
+        w.preview = w.original.clone()
+    }
+    r.wallpapers.clone()
+}
+
+/// The sources in the order of the lists. One without content is left out.
+pub fn read_included_sources(e: Event) -> Vec<Repo> {
+    let all: Vec<Repo> = [
+        Repo { id: CLASSICS.clone(), kind: .Quotes, url: "app:$CLASSICS", name: "Classics", quotes: read_included(CLASSICS, e.field("classics")) },
+        Repo { id: SAMPLES.clone(), kind: .Wallpapers, url: "app:$SAMPLES", name: "Samples", wallpapers: read_samples(e.field("wallpapers")) },
+    ]
+    all.retain { r => !r.quotes.is_empty() || !r.wallpapers.is_empty() }
+    all
+}
+
+/// Puts the included content among the sources. Their documents hold only the switch, so an update brings new content.
+pub fn App.add_included(mut a: App) {
+    for mine in a.included.clone() {
+        if a.data.repos.find_index({ r => r.url == mine.url }) is .Some(i) {
+            a.data.repos[i].quotes = mine.quotes.clone()
+            a.data.repos[i].wallpapers = mine.wallpapers.clone()
+            continue
+        }
+        a.data.repos.push(mine.clone())
+        a.save("repos")
+    }
+    a.drop_retired()
+}
+
+/// Removes sources that came with an older version of the app. Random quotes then come from the included ones.
+priv fn App.drop_retired(mut a: App) {
+    let before = a.data.repos.len()
+    a.data.repos.retain { r => !r.url.starts_with("app:") || r.is_included() }
+    if a.data.repos.len() < before { a.save("repos") }
+    let src = a.settings.random_quote.clone()
+    if !src.starts_with("repo:") || a.data.repos.find_index({ r => src == "repo:${r.id}" }).is_some() { return }
+    a.settings.random_quote = "mine"
+    if a.data.repos.find_index({ r => r.kind == .Quotes && r.is_included() }) is .Some(i) { a.settings.random_quote = "repo:${a.data.repos[i].id}" }
+    a.save("settings")
+}
+
+/// The sources as they are stored and backed up.
+pub fn App.stored_repos(a: App) -> Vec<Repo> {
+    let out = a.data.repos.clone()
+    for r in mut out { if r.is_included() {
+        r.quotes = []
+        r.wallpapers = []
+    } }
+    out
+}

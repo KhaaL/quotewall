@@ -1,0 +1,247 @@
+/// The Quotes screen and its dialogs.
+namespace qw.native
+
+fn Native.collections(m: Native) -> Vec<Choice> {
+    let out: Vec<Choice> = [choice("", "Uncategorized")]
+    for c in m.app.data.book.collections { out.push(choice(c.id, c.name)) }
+    out
+}
+
+fn Native.quotes_page(m: Native, mut v: ui.View<Msg>) {
+    let a = m.app
+    let book = a.data.book
+    let q = a.quotes
+    let remote = q.scope.starts_with("repo:")
+    m.heading(mut v, "head", "Quotes", 26.0)
+    m.buttons(mut v, "tools", m.body_w(), [item("New quote", if q.scope.starts_with("repo:") || q.scope == "wikiquote" { .Plain } else { .Primary }, act("quote_new")), item("Import", .Plain, act("import_pick"))])
+    let favs: u64 = 0
+    let loose: u64 = 0
+    for x in book.quotes {
+        if x.favorite { favs += 1 }
+        if x.collection.is_empty() { loose += 1 }
+    }
+    let scopes: Vec<Choice> = [choice("all", "All quotes (${book.quotes.len()})"), choice("favorites", "Favorites ($favs)")]
+    for c in book.collections {
+        let n: u64 = 0
+        for x in book.quotes { if x.collection == c.id { n += 1 } }
+        scopes.push(choice("c:${c.id}", "${c.name} ($n)"))
+    }
+    scopes.push(choice("c:", "Uncategorized ($loose)"))
+    for r in a.data.repos { if r.kind == .Quotes && r.enabled { scopes.push(Choice { value: "repo:${r.id}", label: "${r.name} (${r.quotes.len()})", group: "Sources" }) } }
+    if a.settings.wikiquote_enabled { scopes.push(Choice { value: "wikiquote", label: "Wikiquote", group: "Sources" }) }
+    m.select(mut v, "scope", "quote_scope", "", "Collection", q.scope, scopes)
+    if q.scope == "wikiquote" {
+        m.wiki(mut v)
+        return
+    }
+    m.field(mut v, "quotes", "Search quotes", true)
+    let extra: Vec<Item> = []
+    if remote {
+        extra.push(item("Random quote", .Primary, act("repo_random", q.scope[5..].clone())))
+        extra.push(item("Copy all to my quotes", .Plain, act("quote_adopt", q.scope[5..].clone())))
+    } else {
+        extra.push(item(if q.selecting { "Done" } else { "Select" }, .Text, act("select_mode")))
+        extra.push(item("New collection", .Text, act("coll_new")))
+        if q.scope.starts_with("c:") && q.scope.len() > 2 {
+            extra.push(item("Rename collection", .Text, act("coll_rename", q.scope[2..].clone())))
+            extra.push(item("Delete collection", .Text, act("coll_drop", q.scope[2..].clone())))
+        }
+        if q.selecting && !q.selected.is_empty() {
+            extra.push(item("Export selected as JSON", .Text, act("export_quotes", "selected", "json")))
+            extra.push(item("Export selected as CSV", .Text, act("export_quotes", "selected", "csv")))
+        }
+    }
+    m.buttons(mut v, "extra", m.body_w(), extra)
+    if q.selecting {
+        m.note(mut v, "count", "${qw.plural(q.selected.len(), "quote", "quotes")} selected")
+        let to: Vec<Choice> = [choice("c:", "Uncategorized")]
+        for c in book.collections { to.push(choice("c:${c.id}", c.name)) }
+        m.select(mut v, "move", "move_selected", "", "Move selected to", " ", to)
+    }
+    let shown: Vec<qw.Quote> = []
+    let total: u64 = 0
+    if remote {
+        let f = qw.QuoteFilter { text: q.text.clone() }
+        for r in a.data.repos { if q.scope == "repo:${r.id}" { for x in r.quotes { if f.accepts(x) {
+            total += 1
+            if total <= m.quote_limit { shown.push(x.clone()) }
+        } } } }
+    } else {
+        // Newest first.
+        let hits = book.select(a.scope_filter())
+        hits.reverse()
+        total = hits.len()
+        for i in 0..std.num.min(total, m.quote_limit) { shown.push(book.quotes[hits[i]].clone()) }
+    }
+    for x in shown { m.card(mut v, x, remote) }
+    if total > m.quote_limit { m.button(mut v, "rest", "Show more", .Plain, .Fill, .MoreQuotes) }
+    if total == 0 {
+        if book.quotes.is_empty() && !remote {
+            m.empty(mut v, "No quotes yet", "", [item("New quote", .Primary, act("quote_new"))])
+        } else {
+            let status: str = if remote { a.repo_status(q.scope[5..]) } else { "" }
+            if status.is_empty() {
+                m.empty(mut v, "Nothing here", "No quote matches this view.", [])
+            } else {
+                m.empty(mut v, "No quotes yet", status, if a.gathering(q.scope[5..]) { [] } else { [item("Load again", .Plain, act("repo_refresh", q.scope[5..].clone()))] })
+            }
+        }
+    }
+}
+
+priv fn Native.card(m: Native, mut v: ui.View<Msg>, q: qw.Quote, remote: bool) {
+    let l = m.look
+    v.col("quote.${q.id}", ui.Box { gap: 6.0 }) { mut v =>
+        m.rule(mut v)
+        if m.app.quotes.selecting && !remote { m.switch(mut v, "pick", "Selected", m.app.quotes.selected.contains(q.id), act("select", q.id)) }
+        m.para(mut v, "text", q.text, 18.0, l.ink, ui.FACE_USER)
+        if !q.language.is_empty() { v.describe_locale(q.language) }
+        m.para(mut v, "author", q.author, 15.0, l.soft, ui.FACE_REGULAR)
+        m.para(mut v, "source", q.source, 13.0, l.soft, ui.FACE_REGULAR)
+        if !q.url.is_empty() {
+            m.button(mut v, "origin", if q.url.contains("wikiquote.org/") { "Wikiquote, ${qw.WIKIQUOTE_LICENSE}" } else if !qw.posted_by(q.source).is_empty() { "Open the post" } else { "Open the source page" }, .Text, .Hug, .Link { url: q.url.clone() })
+            v.describe(0, "Opens in the browser")
+        }
+        if !q.tags.is_empty() { m.para(mut v, "tags", "#${std.text.join(q.tags, "  #")}", 13.0, l.accent, ui.FACE_REGULAR) }
+        if remote {
+            m.buttons(mut v, "tools", m.body_w(), [item("Make wallpaper", .Plain, act("quote_use", q.id)), item("Copy to my quotes", .Plain, act("quote_adopt", q.id))])
+        } else {
+            v.row("tools", ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                m.button(mut v, "use", "Make wallpaper", .Plain, .Hug, act("quote_use", q.id))
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                m.icon_button(mut v, "favorite", if q.favorite { "heart-full" } else { "heart" }, if q.favorite { "Remove from favorites" } else { "Add to favorites" }, q.favorite, act("quote_favorite", q.id))
+                m.icon_button(mut v, "edit", "pencil", "Edit", false, act("quote_edit", q.id))
+                m.icon_button(mut v, "copy", "copy", "Copy text", false, act("quote_text", q.id))
+                m.icon_button(mut v, "delete", "trash", "Delete", false, act("quote_delete", q.id))
+            }
+        }
+    }
+}
+
+/// Searching Wikiquote, and the quotes of one of its pages.
+priv fn Native.wiki(m: Native, mut v: ui.View<Msg>) {
+    let w = m.app.wiki
+    if w.page.is_empty() {
+        m.field(mut v, "wiki", "Search Wikiquote", true)
+        m.button(mut v, "wiki-go", "Search Wikiquote", .Primary, .Fill, submit("wiki_find", ""))
+    } else {
+        m.button(mut v, "wiki-back", "Back to the results", .Plain, .Hug, act("wiki_back"))
+        m.heading(mut v, "wiki-page", w.page)
+        if !w.quotes.is_empty() { m.field(mut v, "quotes", "Search this page", true) }
+    }
+    if w.loading { m.note(mut v, "wiki-wait", "Loading") }
+    if !w.error.is_empty() {
+        m.alert(mut v, "wiki-error", w.error)
+        m.button(mut v, "wiki-retry", "Try again", .Plain, .Hug, act("wiki_retry"))
+    }
+    if w.page.is_empty() {
+        for i in 0..w.hits.len() { m.line(mut v, "hit.$i", w.hits[i].title, w.hits[i].about, false, act("wiki_open", w.hits[i].title)) }
+        if w.searched && w.hits.is_empty() { m.empty(mut v, "Nothing found", "Try the English name of a person, a topic or a work.", []) }
+        m.note(mut v, "wiki-note", "Wikiquote is written by volunteers under ${qw.WIKIQUOTE_LICENSE}. Authors may still hold rights in the words they wrote. Searching sends your words and IP address to the Wikimedia Foundation.")
+        return
+    }
+    let f = qw.QuoteFilter { text: m.app.quotes.text.clone() }
+    let total: u64 = 0
+    for x in w.quotes { if f.accepts(x) {
+        total += 1
+        if total <= m.quote_limit { m.card(mut v, x, true) }
+    } }
+    if total > m.quote_limit { m.button(mut v, "rest", "Show more", .Plain, .Fill, .MoreQuotes) }
+    if total == 0 && !w.quotes.is_empty() { m.empty(mut v, "Nothing here", "No quote on this page matches.", []) }
+}
+
+/// Cancel and the main action of a form.
+fn Native.finish(m: Native, mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    v.row("finish", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        m.button(mut v, "cancel", "Cancel", .Plain, .Fill, act("close"))
+        m.button(mut v, "go", label, .Primary, .Fill, msg)
+    }
+}
+
+fn submit(name: str, id: str, value: str = "") -> Msg { .Submit { act: name.clone(), id: id.clone(), value: value.clone() } }
+
+fn Native.edit_quote_sheet(m: Native, mut v: ui.View<Msg>, key: str, id: str, error: str, use: bool) {
+    m.sheet(mut v, key, if id.is_empty() { "New quote" } else { "Edit quote" }, act("close")) { mut v =>
+        m.alert(mut v, "error", error)
+        m.field(mut v, "text", "Text")
+        m.field(mut v, "author", "Author (optional)")
+        m.field(mut v, "source", "Source (optional)")
+        m.select(mut v, "collection", "put", "collection", "Collection", m.value("collection"), m.collections())
+        m.field(mut v, "tags", "Tags, separated by commas")
+        let fav = m.value("favorite") == "true"
+        m.switch(mut v, "favorite", "Favorite", fav, .Put { key: "favorite", value: "${!fav}" })
+        m.finish(mut v, "Save quote", submit("quote_save", id, if use { "use" } else { "" }))
+    }
+}
+
+fn Native.name_sheet(m: Native, mut v: ui.View<Msg>, key: str, title: str, act_name: str, id: str, error: str) {
+    m.sheet(mut v, key, title, act("close")) { mut v =>
+        m.alert(mut v, "error", error)
+        m.field(mut v, "name", "Name")
+        m.finish(mut v, "Save", submit(act_name, id))
+    }
+}
+
+fn Native.counts(m: Native, mut v: ui.View<Msg>, rows: Vec<(str, u64)>) {
+    v.col("counts", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                m.body(mut v, "name", rows[i].0)
+                v.text("n", "${rows[i].1}", m.type_of(mut v, 16.0, m.look.ink, ui.FACE_SEMIBOLD))
+            }
+        }
+    }
+}
+
+fn Native.import_sheet(m: Native, mut v: ui.View<Msg>, key: str, name: str, p: qw.Plan) {
+    m.sheet(mut v, key, "Import quotes", act("close")) { mut v =>
+        m.body(mut v, "file", name)
+        m.counts(mut v, [("Found", p.found), ("Ready to import", p.rows.len()), ("Duplicates, skipped", p.duplicates), ("Empty or too long, skipped", p.invalid)])
+        if p.rows.is_empty() {
+            m.note(mut v, "none", "There is nothing new to import.")
+            m.button(mut v, "shut", "Close", .Primary, .Fill, act("close"))
+        } else {
+            let to: Vec<Choice> = []
+            if p.rows.find_index({ r => !r.collection.is_empty() }).is_some() { to.push(choice("*", "Collections named in the file")) }
+            for c in m.collections() { to.push(c.clone()) }
+            m.select(mut v, "dest", "put", "dest", "Import into", m.value("dest"), to)
+            m.finish(mut v, "Import ${qw.plural(p.rows.len(), "quote", "quotes")}", submit("import_apply", ""))
+        }
+    }
+}
+
+fn Native.drop_collection_sheet(m: Native, mut v: ui.View<Msg>, key: str, id: str) {
+    let book = m.app.data.book
+    let n: u64 = 0
+    for q in book.quotes { if q.collection == id { n += 1 } }
+    m.sheet(mut v, key, "Delete collection", act("close")) { mut v =>
+        m.body(mut v, "text", "${book.collection_name(id)} holds ${qw.plural(n, "quote", "quotes")}.")
+        m.button(mut v, "keep", "Delete collection, keep quotes", .Primary, .Fill, act("coll_delete", id))
+        if n > 0 { m.button(mut v, "all", "Delete collection and quotes", .Danger, .Fill, act("coll_delete", id, "all")) }
+        m.button(mut v, "cancel", "Cancel", .Plain, .Fill, act("close"))
+    }
+}
+
+fn Native.pick_quote_sheet(m: Native, mut v: ui.View<Msg>, key: str, text: str) {
+    let a = m.app
+    m.sheet(mut v, key, "Choose a quote", act("close")) { mut v =>
+        m.field(mut v, "pick", "Search quotes", true)
+        m.buttons(mut v, "tools", m.body_w(), [item("New quote", .Plain, act("quote_new", "", "use")), item("No quote", .Plain, act("quote_none"))])
+        if a.settings.wikiquote_enabled { m.button(mut v, "wiki", "Search Wikiquote", .Text, .Hug, act("wiki_start")) }
+        for r in a.data.repos { if r.kind == .Quotes && r.enabled && !r.quotes.is_empty() { m.button(mut v, "random.${r.id}", "Random quote from ${r.name}", .Text, .Hug, act("repo_random", r.id)) } }
+        let f = qw.QuoteFilter { text: text.clone() }
+        let n: u64 = 0
+        for q in a.data.book.quotes { if n < PICK_LIMIT && f.accepts(q) {
+            n += 1
+            m.line(mut v, "own.${q.id}", q.text, q.author, q.id == a.editor.comp.quote_id, act("quote_use", q.id))
+        } }
+        for r in a.data.repos { if r.kind == .Quotes && r.enabled { for q in r.quotes { if n < PICK_LIMIT && f.accepts(q) {
+            n += 1
+            m.line(mut v, "far.${q.id}", q.text, q.author, q.id == a.editor.comp.quote_id, act("quote_use", q.id))
+        } } } }
+        if n == 0 { m.note(mut v, "none", "No quotes match.") }
+        if n == PICK_LIMIT { m.note(mut v, "limit", "Showing the first $PICK_LIMIT. Search to narrow the list.") }
+    }
+}
+
+const PICK_LIMIT: u64 = 100

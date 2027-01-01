@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "QuoteWall sample quotes",
+  "quotes": [
+    { "id": "well-begun", "text": "Well begun is half done.", "author": "Proverb", "language": "en", "tags": ["work"] },
+    { "id": "borta-bra", "text": "Borta bra men hemma bäst.", "author": "Swedish proverb", "language": "sv", "tags": ["home"] },
+    { "id": "still-waters", "text": "Still waters run deep.", "author": "Proverb", "language": "en", "tags": ["calm"] },
+    { "id": "festina-lente", "text": "Festina lente.", "author": "Latin proverb", "source": "Quoted by Suetonius, The Lives of the Caesars", "language": "la", "tags": ["work", "calm"] },
+    { "id": "small-steps", "text": "Little strokes fell great oaks.", "author": "Benjamin Franklin", "source": "Poor Richard's Almanack", "language": "en", "tags": ["work"] }
+  ]
+}

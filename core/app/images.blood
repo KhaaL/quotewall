@@ -1,0 +1,199 @@
+/// The images the user brings: single files, web addresses, folders and lists.
+namespace qw
+
+/// Addresses accepted at once.
+pub const MAX_WEB: u64 = 200
+
+/// A folder that is being read. Reading at every start is silent, except about changes.
+pub struct Scan {
+    pub repo: str
+    pub loud: bool
+}
+
+@derive(std.Json)
+struct FolderImage {
+    url: str = ""
+    name: str = ""
+    w: u32 = 0
+    h: u32 = 0
+    mime: str = ""
+}
+
+/// `left` counts pictures the app cannot show: other formats, damaged files, and those over the limit.
+@derive(std.Json)
+struct FolderAnswer {
+    images: Vec<FolderImage> = []
+    left: u64 = 0
+}
+
+/// Fills the Images screen: images added by themselves, the newest first, then each source.
+pub fn App.list_images(mut a: App) {
+    let from = a.images.source.clone()
+    let out: Vec<Wallpaper> = []
+    if from is "all" | "single" | "favorites" {
+        for i in a.data.library.select(a.images.query, a.images.orient) {
+            if from == "favorites" || a.data.library.items[i].wallpaper.single() { out.push(a.data.library.items[i].wallpaper.clone()) }
+        }
+    }
+    for r in a.data.repos {
+        if r.kind == .Wallpapers && r.enabled && (from == "all" || from == "repo:${r.id}") {
+            for w in r.wallpapers { if orientation_ok(a.images.orient, w.width, w.height) && w.matches(a.images.query) { out.push(w.clone()) } }
+        }
+    }
+    a.images.items = move out
+}
+
+/// Clears the filters, so an image that was just added is in view.
+pub fn App.show_all_images(mut a: App) {
+    a.images = ImagesView {}
+    a.list_images()
+}
+
+/// Whether the source `id` is being read.
+pub fn App.reading(a: App, id: str) -> bool { a.gathering(id) || a.scans.find_index({ s => s.repo == id }).is_some() }
+
+/// A file name without its ending.
+pub fn file_title(name: str) -> str {
+    let stem = name.clone()
+    if (try std.text.rfind(stem, ".")).ok() is .Some(at) { if at > 0 { stem = stem[..at].clone() } }
+    plain(stem, 200)
+}
+
+// ---- Web addresses ----
+
+/// The last part of the path, or the server's name.
+priv fn web_title(url: str) -> str {
+    let u = std.url.parse(url) catch { _ => return url.clone() }
+    let parts = u.path.split("/")
+    let name: str = ""
+    std.enc.push_percent_decode_lossy(mut name, parts[parts.len() - 1])
+    let title = file_title(name)
+    if title.is_empty() { u.host.clone() } else { title }
+}
+
+/// Adds the images at `text`, addresses separated by blanks or line breaks. All are added or none.
+pub fn App.add_web(mut a: App, text: str) needs { Clock } {
+    let urls: Vec<str> = []
+    let error: str = ""
+    let known: u64 = 0
+    for raw in std.text.replace(std.text.replace(std.text.replace(text, "\n", " "), "\r", " "), "\t", " ").split(" ") {
+        let url: str = raw.trim()
+        if url.is_empty() { continue }
+        // Keyboards write a capital letter at the start.
+        if std.text.lower(url).starts_with("https://") { url = "https://${url[8..]}" }
+        if !secure_url(url) {
+            if error.is_empty() { error = "This is no full https:// address: ${plain(url, 80)}" }
+        } else if urls.contains(url) || a.data.library.has("web:$url") {
+            known += 1
+        } else {
+            urls.push(url)
+        }
+    }
+    if error.is_empty() && urls.is_empty() { error = if known > 0 { "Already added." } else { "Enter at least one address." } }
+    if error.is_empty() && urls.len() > MAX_WEB { error = "Add at most $MAX_WEB addresses at once." }
+    if !error.is_empty() {
+        a.dialog = .AddImages { urls: text.clone(), error }
+        return
+    }
+    let now = Clock.now_ms()
+    for url in urls {
+        let _ = a.data.library.add(Wallpaper {
+            id: "web:$url", provider: "web", pid: url.clone(), title: web_title(url), thumb: url.clone(), preview: url.clone(),
+            original: url.clone(), source_url: url.clone(), license: "own", retrieved: now,
+        }, now)
+        let _ = a.data.library.set_copy("web:$url", .Pending, 0, "")
+    }
+    a.dialog = .None
+    a.pump()
+    a.save("library")
+    a.show_all_images()
+    a.say("${plural(urls.len(), "image", "images")} added${if known > 0 { ", $known already there" } else { "" }}")
+}
+
+// ---- Folders ----
+
+/// The user chose a folder in Android's picker. Choosing one twice reads it again.
+pub fn App.add_folder(mut a: App, url: str, name: str) needs { Clock } {
+    let id: str = ""
+    if a.data.repos.find_index({ r => r.url == url }) is .Some(i) {
+        id = a.data.repos[i].id.clone()
+        a.data.repos[i].enabled = true
+    } else {
+        id = new_id("r", mut a.rng)
+        a.data.repos.push(Repo { id: id.clone(), kind: .Wallpapers, url: url.clone(), name: if name.trim().is_empty() { "Folder" } else { plain(name, 120) } })
+    }
+    if !a.data.repos[a.repo(id) ?? 0].is_folder() { return }
+    a.save("repos")
+    a.dialog = .None
+    a.screen = "images"
+    a.images = ImagesView { source: "repo:$id" }
+    a.list_images()
+    a.cmds.push(.ScrollTop {})
+    a.scan(id, true)
+}
+
+pub fn App.scan(mut a: App, id: str, loud: bool) {
+    let .Some(i) = a.repo(id) else { return }
+    if a.reading(id) || !a.data.repos[i].is_folder() { return }
+    let known: Vec<Pair> = [Pair { k: w.original.clone(), v: "${w.width} ${w.height} ${w.mime}" } for w in a.data.repos[i].wallpapers]
+    a.scans.push(Scan { repo: id.clone(), loud })
+    a.cmds.push(.ScanFolder { id: id.clone(), url: a.data.repos[i].url.clone(), known })
+}
+
+/// Ends the reading of `id`. Answers whether the user asked for it, or nothing when it was not under way.
+priv fn App.scan_end(mut a: App, id: str) -> Option<bool> {
+    let .Some(s) = a.scans.find_index({ s => s.repo == id }) else { return .None }
+    let loud = a.scans[s].loud
+    a.scans.retain { s => s.repo != id }
+    .Some(loud)
+}
+
+pub fn App.scanned(mut a: App, id: str, body: str) needs { Clock } {
+    let .Some(loud) = a.scan_end(id) else { return }
+    let .Some(i) = a.repo(id) else { return }
+    let found = std.json.decode<FolderAnswer>(body) catch { _ => {
+        a.data.repos[i].error = "The folder could not be read."
+        return
+    } }
+    let now = Clock.now_ms()
+    let out: Vec<Wallpaper> = []
+    for f in found.images {
+        if out.len() >= MAX_MANIFEST_ITEMS { break }
+        if !f.url.starts_with("content:") || f.w == 0 || f.h == 0 { continue }
+        out.push(Wallpaper {
+            id: "repo-$id:${f.url}", provider: "repo:$id", pid: f.url.clone(), title: file_title(f.name), thumb: f.url.clone(), preview: f.url.clone(),
+            original: f.url.clone(), width: f.w, height: f.h, mime: f.mime.clone(), license: "own", retrieved: now,
+        })
+    }
+    let before = a.data.repos[i].wallpapers.len()
+    let same = before == out.len() && a.data.repos[i].error.is_empty() && a.data.repos[i].refreshed > 0
+    if same { for n in 0..before { if a.data.repos[i].wallpapers[n].id != out[n].id { same = false } } }
+    let count = out.len()
+    let name = a.data.repos[i].name.clone()
+    if !same {
+        a.data.repos[i].error = if count == 0 { "This folder and the folders inside it hold no JPEG, PNG or WebP image." } else { "" }
+        a.data.repos[i].wallpapers = move out
+        a.data.repos[i].refreshed = now
+        a.save("repos")
+        a.list_images()
+    }
+    if loud || before != count {
+        let rest: str = if found.left > 0 { ". ${plural(found.left, "picture", "pictures")} could not be used" } else { "" }
+        a.say("$name: ${plural(count, "image", "images")}$rest")
+    }
+}
+
+pub fn App.scan_failed(mut a: App, id: str, reason: str) {
+    let .Some(_) = a.scan_end(id) else { return }
+    let .Some(i) = a.repo(id) else { return }
+    a.data.repos[i].error = if reason == "missing" { "This folder cannot be opened. It was moved, or its storage is not connected. Choose it again if it moved." } else { "The folder could not be read." }
+    a.save("repos")
+}
+
+/// Lets go of source `i` before it is removed.
+pub fn App.drop_folder(mut a: App, i: u64) {
+    if !a.data.repos[i].is_folder() { return }
+    let id = a.data.repos[i].id.clone()
+    a.scans.retain { s => s.repo != id }
+    a.cmds.push(.DropFolder { url: a.data.repos[i].url.clone() })
+}

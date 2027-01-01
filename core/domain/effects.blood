@@ -1,0 +1,79 @@
+/// Typed effects of the application core. Each service has one Android layer in `native/android`
+/// and deterministic layers for tests here.
+namespace qw
+
+/// Milliseconds since the Unix epoch.
+pub service Clock { fn now_ms() -> u64; }
+
+/// One-time entropy that seeds `Rng`. Later draws are pure.
+pub service Entropy { fn seed() -> u64; }
+
+/// Text measurement and glyph coverage. The Android layer draws on a `Canvas`.
+/// Call `begin`, any number of `line`, then `take`.
+pub service Glyphs {
+    /// Advance width of `text` in pixels.
+    fn width(font: Font, text: str) -> f64;
+    /// Starts a transparent `w` by `h` mask.
+    fn begin(w: u32, h: u32) -> ();
+    /// Draws one line. `stroke` 0 fills; above 0 it strokes that many pixels wide.
+    fn line(font: Font, text: str, x: f64, baseline: f64, stroke: f64) -> ();
+    /// Copies 8-bit coverage, row by row, into `out` (`w * h` bytes).
+    fn take(mut out: [u8]) -> ();
+}
+
+/// A resolved font at a pixel size.
+@derive(Eq)
+pub struct Font {
+    pub family: str
+    pub weight: u32
+    pub italic: bool
+    pub size: f64
+    pub spacing: f64
+}
+
+pub layer Clock.Fixed: Clock { fn now_ms() -> u64 { 1_760_000_000_000 } }
+pub layer Entropy.Fixed: Entropy { fn seed() -> u64 { 42 } }
+
+/// Every character is half the font size wide, and masks are fully covered.
+pub layer Glyphs.Mono: Glyphs {
+    fn width(font: Font, text: str) -> f64 {
+        let n: u64 = 0
+        for _ in text.chars() { n += 1 }
+        n.to_f64() * (font.size * 0.5 + font.spacing)
+    }
+    fn begin(w: u32, h: u32) -> () {}
+    fn line(font: Font, text: str, x: f64, baseline: f64, stroke: f64) -> () {}
+    fn take(mut out: [u8]) -> () { for i in 0..out.len() { out[i] = 255 } }
+}
+
+/// xorshift64*, for shuffling. Not for secrets.
+@derive(Copy, Eq)
+pub struct Rng { pub state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed } } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.state = x
+    (x * 0x2545_f491_4f6c_dd1d) >> 11
+}
+
+/// An index below `n`, never equal to `last` when another index exists. `n` 0 gives `.None`.
+pub fn Rng.pick(mut r: Rng, n: u64, last: Option<u64>) -> Option<u64> {
+    if n == 0 { return .None }
+    if last is .Some(l) && l < n && n > 1 {
+        let i = r.next() % (n - 1)
+        return .Some(if i >= l { i + 1 } else { i })
+    }
+    .Some(r.next() % n)
+}
+
+/// A new identifier: a prefix, the time and 32 random bits.
+pub fn new_id(prefix: str, mut r: Rng) -> str needs { Clock } {
+    let bits = r.next() & 0xffff_ffff
+    "$prefix-${Clock.now_ms()}-$bits"
+}

@@ -1,0 +1,223 @@
+/// Quote import and export: JSON, CSV and plain text. Import builds a plan first; nothing
+/// changes until the plan is applied.
+namespace qw
+
+pub const QUOTES_SCHEMA: u32 = 1
+
+@derive(std.Json, Eq)
+pub struct QuoteFile {
+    pub schemaVersion: u32 = QUOTES_SCHEMA
+    pub quotes: Vec<QuoteRow> = []
+}
+
+/// A portable quote. `quote` and `name` are the Quotes Status Creator spellings.
+@derive(std.Json, Eq)
+pub struct QuoteRow {
+    pub text: str = ""
+    @std.Json(omit_empty) pub quote: str = ""
+    pub author: str = ""
+    @std.Json(omit_empty) pub name: str = ""
+    @std.Json(omit_empty) pub source: str = ""
+    @std.Json(omit_empty) pub url: str = ""
+    @std.Json(omit_empty) pub collection: str = ""
+    @std.Json(omit_empty) pub language: str = ""
+    pub tags: Vec<str> = []
+    pub favorite: bool = false
+}
+
+/// A row as files have it. Other programs write `null` for an empty field.
+@derive(std.Json)
+struct WireRow {
+    text: Option<str> = .None
+    quote: Option<str> = .None
+    author: Option<str> = .None
+    name: Option<str> = .None
+    source: Option<str> = .None
+    url: Option<str> = .None
+    collection: Option<str> = .None
+    language: Option<str> = .None
+    tags: Option<Vec<str>> = .None
+    favorite: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImportError { Malformed, Version, Header, Empty }
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .Malformed => "The file could not be read. Check that it is valid JSON, CSV or UTF-8 text.",
+        .Version => "The file uses a newer format than this version of QuoteWall supports.",
+        .Header => "The CSV file needs a header row with a \"quote\" column.",
+        .Empty => "The file has no quotes.",
+    }
+}
+
+@derive(Eq)
+pub struct Plan {
+    pub rows: Vec<QuoteRow> = []
+    pub found: u64 = 0
+    pub invalid: u64 = 0
+    pub duplicates: u64 = 0
+}
+
+/// Reads `body` by file name: `.json`, `.csv`, otherwise one quote per nonempty line.
+pub fn read_quotes(name: str, body: str) -> Vec<QuoteRow> fails { ImportError } {
+    let text: str = if body.starts_with("\u{feff}") { body[3..].clone() } else { body.clone() }
+    let n = std.text.lower(name)
+    if n.ends_with(".json") { return read_json(text)? }
+    if n.ends_with(".csv") { return read_csv(text)? }
+    let rows: Vec<QuoteRow> = []
+    for line in text.lines() {
+        if !line.trim().is_empty() { rows.push(QuoteRow { text: line.trim() }) }
+    }
+    rows
+}
+
+priv fn read_json(text: str) -> Vec<QuoteRow> fails { ImportError } {
+    let cur = std.json.Cursor.new(text)
+    let kind = cur.kind() catch { _ => fail .Malformed }
+    let list = cur
+    if kind is .Object {
+        let v = cur.u64_or("schemaVersion", 0) catch { _ => fail .Malformed }
+        if v > QUOTES_SCHEMA.to_u64() { fail .Version }
+        list = cur.field("quotes") catch { _ => fail .Malformed }
+    }
+    let rows: Vec<QuoteRow> = []
+    loop {
+        let item = list.next_elem() catch { _ => fail .Malformed }
+        let .Some(c) = item else { break }
+        // A row of the wrong shape counts as one invalid entry. The rest still imports.
+        let w = c.decode<WireRow>() ?? WireRow {}
+        let row = QuoteRow {
+            text: w.text ?? "", author: w.author ?? "", source: w.source ?? "", url: w.url ?? "", collection: w.collection ?? "",
+            language: w.language ?? "", tags: w.tags ?? [], favorite: w.favorite ?? false,
+        }
+        // The Quotes Status Creator spellings.
+        if row.text.is_empty() { row.text = w.quote ?? "" }
+        if row.author.is_empty() { row.author = w.name ?? "" }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn read_csv(text: str) -> Vec<QuoteRow> fails { ImportError } {
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let head = cur.next_record(text, opts, mut rec) catch { _ => fail .Malformed }
+    if !head.is_some() { fail .Header }
+    let cols: Vec<str> = []
+    for i in 0..rec.len() { cols.push(std.text.lower(std.text.from_utf8_lossy(rec.field(i)).trim())) }
+    if !cols.contains("quote") && !cols.contains("text") { fail .Header }
+    let rows: Vec<QuoteRow> = []
+    loop {
+        let more = cur.next_record(text, opts, mut rec) catch { _ => fail .Malformed }
+        if !more.is_some() { break }
+        let row = QuoteRow {}
+        let blank = true
+        for i in 0..rec.len() {
+            let v = std.text.from_utf8_lossy(rec.field(i))
+            if !v.trim().is_empty() { blank = false }
+            match cols.get_cloned(i) ?? "" {
+                "quote" | "text" => { row.text = move v },
+                "author" => { row.author = move v },
+                "collection" => { row.collection = v.trim() },
+                "source" => { row.source = move v },
+                "url" => { row.url = v.trim() },
+                "language" => { row.language = v.trim() },
+                "tags" => { row.tags = parse_tags(v) },
+                "favorite" => { row.favorite = v == "true" },
+                _ => {},
+            }
+        }
+        if !blank { rows.push(move row) }
+    }
+    rows
+}
+
+/// Sorts rows into importable, invalid and duplicate, against `book` and within the file.
+pub fn plan_import(book: Book, move rows: Vec<QuoteRow>) -> Plan {
+    let plan = Plan { found: rows.len() }
+    // Unseeded: a crafted file can only slow down the import its own user started.
+    let seen: Set<str> = []
+    for q in book.quotes { let _ = seen.insert(quote_key(q.text, q.author)) }
+    for r in rows {
+        if (try check_text(r.text)).is_err() {
+            plan.invalid += 1
+            continue
+        }
+        let key = quote_key(r.text, r.author)
+        if seen.contains(key) {
+            plan.duplicates += 1
+        } else {
+            let _ = seen.insert(move key)
+            plan.rows.push(r.clone())
+        }
+    }
+    plan
+}
+
+/// Adds every planned row. `dest` is a collection id, or `"*"` to create and use the
+/// collections named in the file.
+pub fn apply_import(mut book: Book, plan: Plan, dest: str, mut rng: Rng) needs { Clock } {
+    let now = Clock.now_ms()
+    for r in plan.rows {
+        let coll = dest.clone()
+        if dest == "*" {
+            coll = ""
+            let want = r.collection.trim()
+            if !want.is_empty() && std.text.lower(want) != "uncategorized" {
+                let at = book.collections.find_index({ c => std.text.lower(c.name) == std.text.lower(want) })
+                if at is .Some(i) {
+                    coll = book.collections[i].id.clone()
+                } else {
+                    coll = new_id("c", mut rng)
+                    book.collections.push(Collection { id: coll.clone(), name: want })
+                }
+            }
+        }
+        let q = Quote {
+            id: new_id("q", mut rng), text: r.text.clone(), author: r.author.clone(), source: r.source.clone(), url: r.url.clone(),
+            collection: move coll, language: r.language.clone(), tags: r.tags.clone(), favorite: r.favorite,
+        }
+        // The plan holds only rows that passed `check_text`.
+        let _ = try book.save(q, now)
+    }
+}
+
+pub fn row_of(book: Book, q: Quote) -> QuoteRow {
+    QuoteRow {
+        text: q.text.clone(), author: q.author.clone(), source: q.source.clone(), url: q.url.clone(), language: q.language.clone(),
+        collection: if q.collection.is_empty() { "" } else { book.collection_name(q.collection) },
+        tags: q.tags.clone(), favorite: q.favorite,
+    }
+}
+
+pub fn export_json(book: Book, ids: Vec<u64>) -> str {
+    let f = QuoteFile {}
+    for i in ids { f.quotes.push(row_of(book, book.quotes[i])) }
+    std.json.encode_pretty(f)
+}
+
+pub fn export_csv(book: Book, ids: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    let opts = csv.Options.rfc4180()
+    out.push_str("quote,author,collection,tags,source,favorite,url\r\n")
+    for i in ids {
+        let r = row_of(book, book.quotes[i])
+        let tags = std.text.join(r.tags, ", ")
+        csv.write_field(mut out, r.text, opts)
+        out.push_str(",")
+        csv.write_field(mut out, r.author, opts)
+        out.push_str(",")
+        csv.write_field(mut out, r.collection, opts)
+        out.push_str(",")
+        csv.write_field(mut out, tags, opts)
+        out.push_str(",")
+        csv.write_field(mut out, r.source, opts)
+        out.push_str(if r.favorite { ",true," } else { ",false," })
+        csv.write_field(mut out, r.url, opts)
+        out.push_str("\r\n")
+    }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,635 @@
+namespace qw
+
+priv fn renders(h: FakeHost) -> u64 {
+    let n: u64 = 0
+    for c in h.sent { if c is .Render { .. } { n += 1 } }
+    n
+}
+
+test "the first start stores the format version and asks no server" {
+    let h = ready_host()
+    assert h.doc("schema") == "2" && h.app.screen == "images" && h.app.images.items.is_empty()
+    for c in h.sent { assert !(c is .Http { .. }) && !(c is .Download { .. }) }
+}
+
+test "everything the user made is back after a restart" {
+    let h = stocked_host()
+    assert h.act("favorite", "repo-list:1")
+    assert h.act("coll_new")
+    assert h.submit("coll_save", "", [Pair { k: "name", v: "Calm" }])
+    assert h.act("theme", "", "dark")
+    assert h.act("compose", "repo-list:1")
+    assert h.act("style", "text.size", "80")
+    let before = h.app.data.clone()
+    let comp = h.app.editor.comp.clone()
+    h.boot()
+    assert h.app.data == before
+    assert h.app.editor.comp == comp
+    assert h.app.settings.theme == "dark"
+    assert before.book.quotes.len() == 2
+}
+
+test "favoriting stores nothing on the device by default" {
+    let h = stocked_host()
+    let _ = h.act("favorite", "repo-list:1")
+    assert h.images.is_empty()
+    assert h.app.data.library.items[0].copy == .Remote
+}
+
+test "a favorite from a list is stored only when it is downloaded by hand" {
+    let h = stocked_host()
+    // Up to 0.12.1 a setting stored every favorite.
+    h.docs.retain { d => d.k != "settings" }
+    h.docs.push(Pair { k: "settings", v: "{\"theme\":\"dark\",\"keep_offline\":true}" })
+    h.boot()
+    assert h.app.settings.theme == "dark"
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("favorite", "repo-list:2")
+    assert h.images.is_empty()
+    let _ = h.act("download", "repo-list:2")
+    assert h.images == ["repo-list:2"] && h.app.data.library.usage() == (1, 1000)
+}
+
+test "at most two downloads run at once" {
+    let h = stocked_host()
+    for i in 1..4u64 { let _ = h.act("favorite", "repo-list:$i") }
+    for i in 1..4u64 { let _ = provide { Clock.Fixed } { h.app.send(Event { act: "download", id: "repo-list:$i" }) } }
+    let n: u64 = 0
+    for c in h.app.take_cmds() { if c is .Download { .. } { n += 1 } }
+    assert n == 2
+}
+
+test "a failed download keeps the favorite and can be retried" {
+    let h = stocked_host()
+    h.download_error = "quota"
+    let _ = h.act("favorite", "repo-list:1")
+    let wallpaper = h.app.data.library.items[0].wallpaper.clone()
+    let _ = h.act("download", "repo-list:1")
+    let f = h.app.data.library.items[0].clone()
+    assert f.copy == .Failed
+    assert f.error.contains("storage")
+    assert f.wallpaper == wallpaper
+    h.download_error = ""
+    let _ = h.act("retry_failed")
+    assert h.app.data.library.items[0].copy == .Offline
+}
+
+test "removing the copy keeps the favorite, removing the favorite deletes the copy" {
+    let h = stocked_host()
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("download", "repo-list:1")
+    assert h.images.len() == 1
+    let _ = h.act("drop_copy", "repo-list:1")
+    assert h.images.is_empty()
+    assert h.app.data.library.items.len() == 1
+    let _ = h.act("download", "repo-list:1")
+    let _ = h.act("favorite", "repo-list:1")
+    assert h.images.is_empty()
+    assert h.app.data.library.items.is_empty()
+}
+
+test "an image that arrives after its favorite was removed is deleted" {
+    let h = stocked_host()
+    let _ = h.act("dl_ok", "repo-list:9")
+    assert h.sent.contains(Cmd.DropImages { ids: ["repo-list:9"] })
+}
+
+test "removing all copies asks first" {
+    let h = stocked_host()
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("download", "repo-list:1")
+    let _ = h.act("drop_all")
+    assert h.images.len() == 1
+    let _ = h.act("close")
+    let _ = h.act("drop_all")
+    let _ = h.act("confirm")
+    assert h.images.is_empty()
+    assert h.app.data.library.items.len() == 1
+}
+
+test "a random wallpaper never changes the quote or style, and the reverse" {
+    let h = stocked_host()
+    for i in 1..4u64 { let _ = h.act("favorite", "repo-list:$i") }
+    let _ = h.act("random_quote")
+    for _ in 0..20 {
+        let a = h.app.editor.comp.clone()
+        let _ = h.act("random_wallpaper")
+        let b = h.app.editor.comp.clone()
+        assert a.quote == b.quote && a.quote_id == b.quote_id && a.author == b.author
+        assert a.style.text == b.style.text
+        assert a.wallpaper != b.wallpaper
+        let _ = h.act("random_quote")
+        let c = h.app.editor.comp.clone()
+        assert b.wallpaper == c.wallpaper && b.backdrop == c.backdrop && b.style == c.style
+        assert b.quote_id != c.quote_id
+    }
+}
+
+test "locks hold, also against Random both" {
+    let h = stocked_host()
+    for i in 1..4u64 { let _ = h.act("favorite", "repo-list:$i") }
+    let _ = h.act("random_both")
+    let _ = h.act("lock", "quote")
+    let before = h.app.editor.comp.clone()
+    let _ = h.act("random_both")
+    assert h.app.editor.comp.quote_id == before.quote_id
+    assert h.app.editor.comp.wallpaper != before.wallpaper
+    let _ = h.act("lock", "wallpaper")
+    let held = h.app.editor.comp.clone()
+    let _ = h.act("random_both")
+    assert h.app.editor.comp == held
+}
+
+test "random quotes honor the filter, and random offline images the device" {
+    let h = stocked_host()
+    let second = h.app.data.book.quotes[1].id.clone()
+    let _ = h.act("quote_favorite", second)
+    let _ = h.act("random_favorites", "", "true")
+    for i in 1..4u64 { let _ = h.act("favorite", "repo-list:$i") }
+    let _ = h.act("download", "repo-list:2")
+    let _ = h.act("random_source", "wallpaper", "favorites")
+    let _ = h.act("net", "", "false")
+    for _ in 0..10 {
+        let _ = h.act("random_both")
+        assert h.app.editor.comp.quote == "Second"
+        assert (h.app.editor.comp.wallpaper ?? Wallpaper {}).id == "repo-list:2"
+    }
+}
+
+test "an empty random pool changes nothing and says why" {
+    let h = FakeHost.new()
+    h.boot()
+    let before = h.app.editor.comp.clone()
+    let _ = h.act("random_wallpaper")
+    let _ = h.act("random_quote")
+    assert h.app.editor.comp == before
+    assert !h.app.toast.is_empty()
+}
+
+test "an image without a free license cannot be composed, stored or exported" {
+    let h = stocked_host()
+    h.app.data.repos[0].wallpapers.push(Wallpaper { id: "x", width: 10, height: 10, license: "All rights reserved" })
+    let _ = h.act("compose", "x")
+    assert h.app.editor.comp.wallpaper == .None
+    let _ = h.act("favorite", "x")
+    let _ = h.act("download", "x")
+    assert h.images.is_empty()
+    h.app.editor.comp.wallpaper = .Some(Wallpaper { id: "x", width: 10, height: 10, license: "" })
+    h.app.editor.comp.backdrop.kind = "image"
+    let _ = h.act("export")
+    for c in h.sent { assert !(c is .Export { .. }) }
+}
+
+test "the gradient button opens the controls, and a ready-made one keeps the angle and the wallpaper" {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    let wall = h.app.editor.comp.wallpaper.clone()
+    assert wall.is_some()
+    let _ = h.act("pick_wallpaper")
+    let _ = h.act("gradient")
+    assert h.app.dialog == .None && h.app.editor.tab == "image"
+    assert h.app.editor.comp.backdrop.kind == "gradient" && h.app.editor.comp.wallpaper == wall
+    let _ = h.act("style", "angle", "75")
+    for f in FADES {
+        let _ = h.act("gradient_use", f.id)
+        assert h.app.editor.comp.backdrop == Backdrop { kind: "gradient", from: f.from.clone(), to: f.to.clone(), angle: 75.0 }
+        assert h.app.editor.comp.backdrop.normalized() == h.app.editor.comp.backdrop
+        assert [x.id.clone() for x in FADES if h.app.editor.comp.backdrop.shows(x)] == [f.id.clone()]
+    }
+    let last = h.app.editor.comp.backdrop.clone()
+    let _ = h.act("gradient_use", "nope")
+    assert h.app.editor.comp.backdrop == last
+    let _ = h.act("style", "backdrop", "image")
+    assert h.app.editor.comp.backdrop.kind == "image" && h.app.editor.comp.wallpaper == wall
+}
+
+test "the full-screen preview is drawn sharper, and never larger than the output" {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    for size in [("1080x2400", 887u32, 1972u32), ("3840x2160", 1764, 992), ("640x960", 640, 960)] {
+        let _ = h.act("size", "", size.0)
+        let _ = h.act("preview_open")
+        let .Render { w, h: high, .. } = h.sent[h.sent.len() - 1] else { assert false; return }
+        assert w == size.1 && high == size.2
+        assert w.to_u64() * high.to_u64() * 4 < 7_100_000
+        let _ = h.act("preview_close")
+        let .Render { w: small, h: low, .. } = h.sent[h.sent.len() - 1] else { assert false; return }
+        assert std.num.max(small, low) == PREVIEW_SIDE
+    }
+    let _ = h.act("preview_open")
+    let _ = h.act("go", "quotes")
+    assert !h.app.editor.full
+}
+
+test "invalid sizes never reach the renderer" {
+    let h = stocked_host()
+    let _ = h.act("go", "create")
+    let (w, hh) = (h.app.editor.comp.style.width, h.app.editor.comp.style.height)
+    for bad in ["0x0", "63x100", "9000x100", "8000x8000", "x", "99999999999999999999x5", "-5x100", "axb"] {
+        let _ = h.act("size", "", bad)
+        assert h.app.editor.comp.style.width == w
+        assert h.app.editor.comp.style.height == hh
+    }
+    let _ = h.submit("size_custom", "", [Pair { k: "w", v: "1e9" }, Pair { k: "h", v: "" }])
+    assert h.app.editor.comp.style.width == w
+    let _ = h.act("size", "", "3840x2160")
+    assert h.app.editor.comp.style.width == 3840
+}
+
+test "unchanged compositions are not drawn again" {
+    let h = stocked_host()
+    let _ = h.act("go", "create")
+    let n = renders(h)
+    let _ = h.act("tab", "image")
+    let _ = h.act("tab", "export")
+    assert renders(h) == n
+    let _ = h.act("style", "blur", "10")
+    assert renders(h) == n + 1
+}
+
+test "a preview answer for an older request is ignored" {
+    let h = stocked_host()
+    let _ = h.act("go", "create")
+    let report = h.app.editor.report.clone()
+    let _ = h.send(Event { act: "rendered", n: 0.0, value: "{\"overflow\":true}" })
+    assert h.app.editor.report == report
+}
+
+test "exports carry the credit and are kept as recent" {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    let _ = h.act("export")
+    let credit: str = ""
+    for c in h.sent { if c is .Export { credit: x, .. } { credit = x.clone() } }
+    assert credit.contains("Ann")
+    assert credit.contains("CC BY 4.0")
+    assert h.app.recents.len() == 1
+    assert h.app.editor.stage == ""
+}
+
+test "offline, a wallpaper without a copy cannot be exported, one with a copy can" {
+    let h = stocked_host()
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("compose", "repo-list:1")
+    let _ = h.act("net", "", "false")
+    assert !h.app.export_block().is_empty()
+    let _ = h.act("net", "", "true")
+    let _ = h.act("download", "repo-list:1")
+    let _ = h.act("net", "", "false")
+    assert h.app.export_block().is_empty()
+}
+
+test "a restore needs a choice, replaces fully, and a bad file changes nothing" {
+    let h = stocked_host()
+    let before = h.app.data.clone()
+    let _ = h.send(Event { act: "file_text", id: "backup", value: "{\"app\":\"quotewall\",\"book\":" })
+    assert h.app.data == before
+    let b = Backup { book: Book { quotes: [Quote { id: "z", text: "Z" }] } }
+    let _ = h.send(Event { act: "file_text", id: "backup", value: std.json.encode(b) })
+    assert h.app.data == before
+    let _ = h.act("restore", "", "merge")
+    assert h.app.data.book.quotes.len() == 3
+    let _ = h.send(Event { act: "file_text", id: "backup", value: std.json.encode(b) })
+    let _ = h.act("restore", "", "replace")
+    assert h.app.data.book.quotes.len() == 1
+    h.boot()
+    assert h.app.data.book.quotes.len() == 1
+}
+
+test "an import shows a plan first and cancel changes nothing" {
+    let h = stocked_host()
+    let e = Event { act: "file_text", id: "quotes", value: "first\nNew one", fields: [Pair { k: "name", v: "q.txt" }] }
+    let _ = h.send(e)
+    assert h.app.data.book.quotes.len() == 2
+    let _ = h.act("close")
+    let _ = h.submit("import_apply", "", [])
+    assert h.app.data.book.quotes.len() == 2
+    let _ = h.send(e)
+    let _ = h.submit("import_apply", "", [Pair { k: "dest", v: "" }])
+    assert h.app.data.book.quotes.len() == 3
+}
+
+test "damaged saved data is set aside and the rest loads" {
+    let h = stocked_host()
+    let _ = h.act("favorite", "repo-list:1")
+    for d in mut h.docs { if d.k == "book" { d.v = "{broken" } }
+    h.boot()
+    assert h.app.data.library.items.len() == 1
+    assert h.app.data.book.quotes.is_empty()
+    assert h.doc("damaged:book") == "{broken"
+}
+
+test "data from a newer version is never overwritten" {
+    let h = stocked_host()
+    for d in mut h.docs { if d.k == "schema" { d.v = "99" } }
+    let docs = h.docs.clone()
+    h.boot()
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("theme", "", "dark")
+    assert h.docs == docs
+}
+
+test "sources: https only, no doubles, and a failure keeps old items" {
+    let h = ready_host()
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "http://example.org/q.json" }])
+    assert h.app.data.repos.is_empty()
+    h.answer = "{\"schemaVersion\":1,\"name\":\"S\",\"quotes\":[{\"id\":\"1\",\"text\":\"Remote\"}]}"
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "https://example.org/q.json" }])
+    let _ = h.submit("repo_add", "quotes", [Pair { k: "url", v: "https://example.org/q.json" }])
+    assert h.app.data.repos.len() == 1
+    assert h.app.data.repos[0].quotes.len() == 1
+    let id = h.app.data.repos[0].id.clone()
+    h.answer = "not json"
+    let _ = h.act("repo_refresh", id)
+    assert h.app.data.repos[0].quotes.len() == 1
+    assert !h.app.data.repos[0].error.is_empty()
+    assert h.app.data.book.quotes.len() == 2
+    let _ = h.act("quote_adopt", id)
+    assert h.app.data.book.quotes.len() == 3
+}
+
+test "dragging moves the text and stays in bounds" {
+    let h = stocked_host()
+    let _ = h.act("random_quote")
+    let _ = h.act("go", "create")
+    let _ = h.submit("drag", "", [Pair { k: "dx", v: "0.1" }, Pair { k: "dy", v: "-9" }])
+    assert h.app.editor.comp.style.x > 0.5
+    assert h.app.editor.comp.style.y == 0.0
+}
+
+/// A composition whose text block is 0.4 by 0.2 in an area of 0.9 by 0.8 that starts at 0.05, 0.1.
+priv fn dragged_host() -> FakeHost {
+    let h = stocked_host()
+    let _ = h.act("random_quote")
+    let _ = h.act("go", "create")
+    h.app.editor.report = Report { bw: 0.4, bh: 0.2, ax: 0.05, ay: 0.1, aw: 0.9, ah: 0.8 }
+    h
+}
+
+priv fn pull(mut h: FakeHost, dx: str, dy: str) {
+    let report = h.app.editor.report.clone()
+    let _ = h.submit("drag", "", [Pair { k: "dx", v: dx.clone() }, Pair { k: "dy", v: dy.clone() }, Pair { k: "near_x", v: "0.03" }, Pair { k: "near_y", v: "0.02" }])
+    // The fake host answers a drawing with a report of its own.
+    h.app.editor.report = report.clone()
+}
+
+priv fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { (x - b).abs() < 0.0001 } else { false } }
+
+test "a dragged text snaps to the middle and the edges, and comes loose again" {
+    let h = dragged_host()
+    h.app.editor.comp.style.x = 0.3
+    h.app.editor.comp.style.y = 0.2
+    // Small steps add up, also while the text is held by a line.
+    for _ in 0..10 { pull(mut h, "0.005", "0.03") }
+    assert (h.app.editor.comp.style.y - 0.7).abs() < 0.0001 && h.app.editor.guide_y.is_none()
+    for _ in 0..6 { pull(mut h, "0.0", "-0.019") }
+    assert h.app.editor.comp.style.y == 0.5 && near(h.app.editor.guide_y, 0.5)
+    for _ in 0..3 { pull(mut h, "0.0", "-0.019") }
+    assert h.app.editor.comp.style.y < 0.46 && h.app.editor.guide_y.is_none()
+    pull(mut h, "-9.0", "9.0")
+    assert h.app.editor.comp.style.x == 0.0 && near(h.app.editor.guide_x, 0.05) && near(h.app.editor.guide_y, 0.9)
+    let _ = h.act("drag_end")
+    assert h.app.editor.guide_x.is_none() && h.app.editor.guide_y.is_none() && h.app.editor.pull.is_none()
+}
+
+test "a text dragged along one axis keeps its place on the other" {
+    let h = dragged_host()
+    h.app.editor.comp.style.x = 0.3
+    h.app.editor.comp.style.y = 0.2
+    // A short move is free, so the place can be corrected by a little.
+    pull(mut h, "0.01", "0.0")
+    assert (h.app.editor.comp.style.x - 0.32).abs() < 0.0001 && h.app.editor.guide_x.is_none()
+    pull(mut h, "0.0", "0.06")
+    assert h.app.editor.comp.style.x == 0.3 && near(h.app.editor.guide_x, 0.4)
+    // Leaving the line takes the text to the finger.
+    pull(mut h, "0.05", "0.0")
+    assert (h.app.editor.comp.style.x - 0.42).abs() < 0.0001 && h.app.editor.guide_x.is_none()
+}
+
+test "a wide text keeps free places between the lines" {
+    let h = dragged_host()
+    h.app.editor.report.bw = 0.8
+    h.app.editor.comp.style.x = 0.5
+    pull(mut h, "0.025", "0.0")
+    assert (h.app.editor.comp.style.x - 0.75).abs() < 0.0001 && h.app.editor.guide_x.is_none()
+}
+
+test "saved wallpapers are a part of Images, and a second tap on Images leaves them" {
+    let h = stocked_host()
+    let _ = h.act("go", "create")
+    let _ = h.act("saved")
+    assert h.app.screen == "images" && h.app.images.saved
+    let _ = h.act("go", "create")
+    let _ = h.act("go", "images")
+    assert h.app.images.saved
+    let _ = h.act("go", "images")
+    assert h.app.screen == "images" && !h.app.images.saved
+}
+
+test "random events never crash the app or break its invariants" {
+    let acts: [str; 40] = [
+        "go", "favorite", "compose", "random_both", "random_quote", "random_wallpaper", "lock", "style", "size",
+        "confirm", "close", "quote_save", "quote_delete", "quote_favorite",
+        "coll_save", "coll_delete", "soft_note", "drop_all", "drop_copy", "download", "find", "web_add",
+        "orient", "repo_remove", "export", "net", "place", "drag", "reset", "recent", "source", "export_quotes", "backup", "set", "gradient", "gradient_use",
+        "keep", "saved", "saved_open", "saved_delete",
+    ]
+    let ids: [str; 14] = ["", "images", "create", "quotes", "repo-list:1", "repo-list:2", "q1", "text.size", "x", "quote", "image", "bottom", "0", "size"]
+    let values: [str; 9] = ["", "true", "false", "confirmed", "1080x1920", "-1", "nan", "all", "space"]
+    verify.property(seed: 41, trials: 40, shrink_replays: 64) { mut t =>
+        let h = stocked_host()
+        for _ in 0..25 {
+            let e = Event { act: acts[t.pick(40)].clone(), id: ids[t.pick(14)].clone(), value: values[t.pick(9)].clone(), n: t.pick(3).to_f64() }
+            for k in ["text", "name", "x", "dx", "w", "h", "urls"] { e.fields.push(Pair { k: k.clone(), v: values[t.pick(9)].clone() }) }
+            let _ = h.send(e)
+            let s = h.app.editor.comp.style.clone()
+            if s.normalized(h.app.settings.max_megapixels) != s && h.app.screen == "create" { return false }
+            for i in 0..h.app.data.library.items.len() {
+                if h.app.data.library.find(h.app.data.library.items[i].wallpaper.id) != .Some(i) { return false }
+            }
+        }
+        // A restart here is always online and finishes waiting downloads, so they finish first.
+        let _ = h.act("net", "", "true")
+        let data = h.app.data.clone()
+        h.boot()
+        h.app.data == data
+    }
+}
+
+test "a wallpaper goes only to a screen the host offers" {
+    let h = FakeHost.new()
+    h.boot()
+    let _ = h.act("export", "", "lock")
+    let _ = h.act("set_wallpaper")
+    assert h.app.dialog is .Exported { .. }
+    h.app.host.targets = ["home", "lock"]
+    let _ = h.act("set_wallpaper")
+    assert h.app.dialog == .SetWallpaper {}
+    for to in ["lock", "both", "other"] { let _ = h.act("export", "", to) }
+    let went: Vec<str> = []
+    for c in h.sent { if c is .Export { to, .. } { went.push(to.clone()) } }
+    assert went == ["file", "lock", "file", "file"]
+}
+
+test "sizes, counts and sources read as plain words" {
+    assert megabytes(1.0) == "1 kB" && megabytes(999_000.0) == "999 kB" && megabytes(1_250_000.0) == "1.3 MB" && megabytes(2.0e9) == "2.0 GB"
+    assert plural(1, "quote", "quotes") == "1 quote" && plural(0, "quote", "quotes") == "0 quotes"
+    let h = stocked_host()
+    assert provider_name(h.app, "commons") == "Wikimedia Commons" && provider_name(h.app, "repo:list") == "List" && provider_name(h.app, "repo:gone") == "Removed source"
+    assert title_of(Composition {}) == "No image"
+    let _ = h.act("compose", "repo-list:1")
+    assert describe(h.app.editor.comp).starts_with("Preview: ")
+}
+
+test "a download queued without a network finishes after a restart" {
+    let h = stocked_host()
+    let _ = h.act("favorite", "repo-list:1")
+    let _ = h.act("net", "", "false")
+    let _ = h.act("download", "repo-list:1")
+    assert h.app.data.library.items[0].copy == .Pending && h.images.is_empty()
+    h.boot()
+    assert h.app.data.library.items[0].copy == .Offline && h.images == ["repo-list:1"]
+}
+
+/// Starts a phone with a screen of 1440 by 3120 pixels, the quotes file and `docs`.
+priv fn phone(docs: Vec<Pair>) -> FakeHost {
+    let h = FakeHost.new()
+    h.docs = docs.clone()
+    let all = docs.clone()
+    for p in [("screen_w", "1440"), ("screen_h", "3120"), ("classics", "{\"quotes\":[{\"text\":\"Included\"}]}")] { all.push(Pair { k: p.0.clone(), v: p.1.clone() }) }
+    let _ = h.submit("boot", "", all)
+    h
+}
+
+test "a new phone starts with its own screen size and random sources that hold something" {
+    let h = phone([])
+    let st = h.app.editor.comp.style.clone()
+    assert st.width == 1440 && st.height == 3120
+    let _ = h.act("random_quote")
+    assert h.app.editor.comp.quote == "Included"
+    h.app.data.repos.push(Repo { id: "l", kind: .Wallpapers, url: "https://x.org/l.json", wallpapers: [Wallpaper { id: "w", width: 10, height: 10, license: "cc0" }] })
+    let _ = h.act("random_wallpaper")
+    assert h.app.editor.comp.wallpaper is .Some(w) && w.id == "w"
+}
+
+test "sources and defaults that Settings no longer offers get a replacement" {
+    for p in [("offline", "favorites"), ("results", "all"), ("repo:l", "repo:l")] {
+        let h = phone([Pair { k: "schema", v: "2" }, Pair { k: "settings", v: "{\"family\":\"Inter\",\"theme\":\"dark\",\"random_wallpaper\":\"${p.0}\"}" }])
+        assert h.app.settings.random_wallpaper == p.1 && h.app.settings.theme == "dark"
+        assert h.app.fresh_composition().style.text.family == "Lora"
+    }
+}
+
+test "an update replaces only old defaults, and only once" {
+    let old: Vec<Pair> = [Pair { k: "schema", v: "1" }, Pair { k: "settings", v: "{\"width\":1080,\"height\":2400,\"random_wallpaper\":\"favorites\",\"random_quote\":\"mine\"}" }]
+    let ed = EditorDoc { comp: Composition { quote: "Kept" } }
+    old.push(Pair { k: "editor", v: std.json.encode(ed) })
+    let h = phone(old)
+    assert h.app.editor.comp.style.width == 1440 && h.app.editor.comp.quote == "Kept"
+    assert h.app.settings.random_wallpaper == "all" && h.app.settings.random_quote == "repo:classics" && h.doc("schema") == "2"
+    // A choice made afterwards stays, even when it equals an old default.
+    let _ = h.act("random_source", "wallpaper", "favorites")
+    let _ = h.act("size", "", "1080x2400")
+    let again = phone(h.docs)
+    assert again.app.settings.random_wallpaper == "favorites" && again.app.editor.comp.style.width == 1080
+    // Another size, own quotes and favorites are choices already before the update.
+    ed.comp.style.width = 1000
+    let book = Book { quotes: [Quote { id: "1", text: "Mine" }] }
+    let lib = Library {}
+    let _ = lib.add(Wallpaper { id: "f", width: 10, height: 10, license: "cc0" }, 1)
+    let own = phone([Pair { k: "schema", v: "1" }, Pair { k: "settings", v: "{\"random_wallpaper\":\"favorites\"}" }, Pair { k: "editor", v: std.json.encode(ed) }, Pair { k: "book", v: std.json.encode(book) }, Pair { k: "library", v: std.json.encode(lib) }])
+    assert own.app.editor.comp.style.width == 1000 && own.app.settings.random_wallpaper == "favorites" && own.app.settings.random_quote == "mine"
+}
+
+test "random wallpapers from all images count a favorite once and skip what cannot load" {
+    let h = stocked_host()
+    assert h.app.settings.random_wallpaper == "all" && h.app.wallpaper_pool().len() == 3
+    let _ = h.act("favorite", "repo-list:1")
+    assert h.app.wallpaper_pool().len() == 3
+    let _ = h.act("download", "repo-list:1")
+    let _ = h.act("net", "", "false")
+    assert [w.id.clone() for w in h.app.wallpaper_pool()] == ["repo-list:1"]
+}
+
+test "one slider darkens or lightens" {
+    let h = ready_host()
+    let _ = h.act("style", "veil", "-40")
+    assert h.app.editor.comp.style.darken == 0.4 && h.app.editor.comp.style.lighten == 0.0
+    let _ = h.act("style", "veil", "25")
+    assert h.app.editor.comp.style.darken == 0.0 && h.app.editor.comp.style.lighten == 0.25
+}
+
+test "editing keeps the language, and exports hold all quotes or the selection" {
+    let h = ready_host()
+    let id = h.app.data.book.quotes[0].id.clone()
+    h.app.data.book.quotes[0].language = "sv"
+    let _ = h.submit("quote_save", id, [Pair { k: "text", v: "Changed" }])
+    assert h.app.data.book.quotes[0].text == "Changed" && h.app.data.book.quotes[0].language == "sv"
+    let _ = h.act("quote_find", "", "Second")
+    let _ = h.act("select_mode")
+    let _ = h.act("select", id)
+    h.sent = []
+    let _ = h.act("export_quotes", "", "json")
+    let _ = h.act("export_quotes", "selected", "json")
+    let texts: Vec<str> = []
+    for c in h.sent { if c is .SaveText { text, .. } { texts.push(text.clone()) } }
+    assert texts.len() == 2 && texts[0].contains("Second") && texts[0].contains("Changed")
+    assert texts[1].contains("Changed") && !texts[1].contains("Second")
+}
+
+test "a saved wallpaper opens as it was, and the one it replaces is recent" {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    let _ = h.act("quote_use", h.app.data.book.quotes[0].id.clone())
+    let _ = h.act("place", "", "")
+    let _ = h.act("style", "x", "20")
+    let _ = h.act("style", "text.family", "Caveat")
+    let first = h.app.editor.comp.clone()
+    assert !h.app.is_saved()
+    let _ = h.act("keep")
+    let _ = h.act("keep")
+    assert h.app.is_saved() && h.app.data.saved.len() == 1
+    let _ = h.act("compose", "repo-list:2")
+    let _ = h.act("style", "x", "80")
+    let second = h.app.editor.comp.clone()
+    // A restart keeps both.
+    h.boot()
+    let _ = h.act("saved_open", h.app.data.saved[0].id.clone())
+    assert h.app.editor.comp == first && h.app.dialog == .None
+    assert h.app.recents == [second.clone()]
+    // The first is saved, so leaving it adds nothing.
+    let _ = h.act("saved")
+    let _ = h.act("recent", "0")
+    assert h.app.dialog == .None && h.app.editor.comp == second && h.app.recents.len() == 1
+    let id = h.app.data.saved[0].id.clone()
+    let _ = h.act("saved_delete", id)
+    assert h.app.data.saved.len() == 1
+    let _ = h.act("confirm")
+    assert h.app.data.saved.is_empty() && h.app.dialog == .None && !h.doc("saved").contains(id)
+}
+
+test "backups hold saved wallpapers without the images of this phone" {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    let _ = h.act("keep")
+    let _ = h.submit("file_image", "local-1", [Pair { k: "w", v: "100" }, Pair { k: "h", v: "200" }, Pair { k: "name", v: "a.jpg" }])
+    let _ = h.act("compose", "local-1")
+    let _ = h.act("style", "x", "20")
+    let _ = h.act("keep")
+    // Removing the image warns about the saved wallpaper.
+    let _ = h.act("favorite", "local-1")
+    assert h.app.dialog is .Confirm { body, .. } && body.contains("saved wallpaper")
+    let _ = h.act("close")
+    h.sent = []
+    let _ = h.act("backup")
+    let text: str = ""
+    for c in h.sent { if c is .SaveText { text: t, .. } { text = t.clone() } }
+    let b = read_backup(text) ?? Backup {}
+    assert b.saved.len() == 2
+    assert b.saved[0].comp.wallpaper.is_none() && b.saved[0].comp.backdrop.kind == "gradient" && b.saved[0].comp.style.x == 0.2
+    assert b.saved[1].comp.wallpaper is .Some(w) && w.id == "repo-list:1"
+    let into = UserData { saved: [h.app.data.saved[0].clone()] }
+    merge_backup(mut into, b)
+    // What is here wins, with its image.
+    assert into.saved.len() == 2 && into.saved[0].comp.wallpaper.is_some()
+}

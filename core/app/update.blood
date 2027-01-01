@@ -1,0 +1,652 @@
+/// Every event the app understands. `App.send` is the only entry point that changes state.
+namespace qw
+
+pub fn App.new() -> App needs { Entropy } { App { rng: Rng.new(Entropy.seed()) } }
+
+/// Handles one event. The answer is `false` for an unknown `act`.
+pub fn App.send(mut a: App, e: Event) -> bool needs { Clock } {
+    // Saving before the stored data is here would overwrite it. Early events wait for `boot`.
+    if !a.loaded && e.act != "boot" {
+        a.early.push(e.clone())
+        return true
+    }
+    let known = a.handle(e)
+    for x in std.mem.take(mut a.early) { let _ = a.handle(x) }
+    known
+}
+
+priv fn App.handle(mut a: App, e: Event) -> bool needs { Clock } {
+    let known = a.on_host(e) || a.on_navigation(e) || a.on_wallpapers(e) || a.on_quotes(e) || a.on_editor(e) || a.on_settings(e)
+    a.preview()
+    known
+}
+
+/// Commands issued since the last call.
+pub fn App.take_cmds(mut a: App) -> Vec<Cmd> { std.mem.take(mut a.cmds) }
+
+/// Splits `kind:rest`.
+priv fn split_id(id: str) -> (str, str) {
+    let at = std.text.find(id, ":") catch { _ => return (id.clone(), "") }
+    (id[..at].clone(), id[at + 1..].clone())
+}
+
+/// Answers to commands.
+priv fn App.on_host(mut a: App, e: Event) -> bool needs { Clock } {
+    let status = bound(e.n, 0.0, 999.0).to_u32()
+    match e.act {
+        "boot" => { a.boot(e) },
+        "http_ok" => {
+            let (kind, rest) = split_id(e.id)
+            if kind == "repo" {
+                a.repo_answer(rest, e.value)
+            } else if kind == "posts" {
+                a.gather_answer(rest, e.value)
+            } else if kind == "wiki" {
+                if rest == "${a.wiki.seq}" { a.wiki_answer(e.value) }
+            }
+        },
+        "http_err" => {
+            let (kind, rest) = split_id(e.id)
+            if kind == "repo" {
+                a.repo_failed(rest, e.value, status)
+            } else if kind == "posts" {
+                a.gather_failed(rest, e.value, status)
+            } else if kind == "wiki" {
+                if rest == "${a.wiki.seq}" { a.wiki_failed(e.value, status) }
+            }
+        },
+        "dl_ok" => { a.downloaded(e.id, bound(e.n, 0.0, 1.0e12).to_u64(), e.pixels("w"), e.pixels("h"), e.field("mime")) },
+        "dl_err" => { a.download_failed(e.id, e.value, status) },
+        "timer" => {
+            let (kind, rest) = split_id(e.id)
+            if kind == "toast" && rest == "${a.toast_seq}" { a.toast = "" }
+        },
+        "save_err" => { a.say("Your last change could not be saved: ${e.value}. Export a backup from Settings.") },
+        "net" => {
+            let was = a.host.online
+            a.host.online = e.value == "true"
+            if a.host.online && !was { a.pump() }
+        },
+        "file_text" => { a.on_file(e) },
+        "file_image" => { a.add_local(e) },
+        "folder" => { a.add_folder(e.value, e.field("name")) },
+        "folder_ok" => { a.scanned(e.id, e.value) },
+        "folder_err" => { a.scan_failed(e.id, e.value) },
+        "file_err" => { a.say(render_message(e.value)) },
+        "rendered" => {
+            if status_seq(e.n) == a.editor.seq {
+                a.editor.report = std.json.decode<Report>(e.value) ?? Report {}
+                a.editor.error = ""
+            }
+        },
+        "render_err" => { if status_seq(e.n) == a.editor.seq { a.editor.error = render_message(e.value) } },
+        "export_stage" => { if !a.editor.stage.is_empty() { a.editor.stage = e.value.clone() } },
+        "export_ok" => { a.exported(e.n, e.id, e.value) },
+        "export_err" => {
+            a.editor.stage = ""
+            if e.value != "cancelled" { a.editor.error = render_message(e.value) }
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// A width or height in the fields of an event.
+fn Event.pixels(e: Event, key: str) -> u32 { std.num.min(std.num.parse_u64(e.field(key)) ?? 0, 1_000_000).to_u32() }
+
+priv fn status_seq(n: f64) -> u32 { bound(n, 0.0, 4.0e9).to_u32() }
+
+priv fn App.on_navigation(mut a: App, e: Event) -> bool needs { Clock } {
+    match e.act {
+        "go" => {
+            if e.id is "images" | "quotes" | "create" | "settings" {
+                if a.screen != e.id { a.cmds.push(.ScrollTop {}) }
+                // A second tap on Images leaves the saved wallpapers.
+                if e.id == "images" && a.screen == "images" && a.images.saved {
+                    a.images.saved = false
+                    a.cmds.push(.ScrollTop {})
+                }
+                a.screen = e.id.clone()
+                a.dialog = .None
+                a.editor.full = false
+                if a.screen == "create" { a.editor.last = "" }
+            }
+        },
+        "close" => { a.dialog = .None },
+        "toast_close" => { a.toast = "" },
+        "confirm" => {
+            if a.dialog is .Confirm { act, id, .. } {
+                let next = Event { act: act.clone(), id: id.clone(), value: "confirmed" }
+                a.dialog = .None
+                return a.on_wallpapers(next) || a.on_quotes(next) || a.on_editor(next) || a.on_settings(next)
+            }
+        },
+        "copy" => {
+            a.cmds.push(.CopyText { text: e.value.clone() })
+            a.say("Copied")
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// Opens a confirmation. Answers `true` once the user has confirmed.
+priv fn App.confirmed(mut a: App, e: Event, title: str, body: str, verb: str) -> bool {
+    if e.value == "confirmed" { return true }
+    a.dialog = .Confirm { act: e.act.clone(), id: e.id.clone(), title: title.clone(), body: body.clone(), verb: verb.clone() }
+    false
+}
+
+priv fn App.on_wallpapers(mut a: App, e: Event) -> bool needs { Clock } {
+    match e.act {
+        "find" => {
+            a.images.query = e.value.clone()
+            a.list_images()
+        },
+        "source" => {
+            a.images.source = e.value.clone()
+            a.list_images()
+        },
+        "orient" => {
+            a.images.orient = e.value.clone()
+            a.list_images()
+        },
+        "images_new" => { a.dialog = .AddImages { urls: "", error: "" } },
+        "web_add" => { a.add_web(e.field("urls")) },
+        "folder_pick" => {
+            a.dialog = .None
+            a.cmds.push(.PickFolder {})
+        },
+        "details" => { a.dialog = .Details { id: e.id.clone(), full: false } },
+        "full" => { a.dialog = .Details { id: e.id.clone(), full: true } },
+        "favorite" => {
+            let single = false
+            if a.data.library.find(e.id) is .Some(i) { single = a.data.library.items[i].wallpaper.single() }
+            let body: str = "QuoteWall holds its own copy of this image. Removing it deletes that copy. The original stays where it is."
+            let id = e.id.clone()
+            if a.saved_uses(|w: Wallpaper| -> bool { w.id == id && w.provider == "local" }) { body.push(" A saved wallpaper shows this image and will lose it.") }
+            if single && !a.confirmed(e, "Remove this image?", body, "Remove") { return true }
+            a.toggle_wallpaper(e.id)
+        },
+        "compose" => {
+            if a.wallpaper(e.id) is .Some(w) {
+                a.dialog = .None
+                a.use_wallpaper(w)
+                a.screen = "create"
+                a.editor.last = ""
+                a.cmds.push(.ScrollTop {})
+            }
+        },
+        "download" => { a.queue(e.id) },
+        "drop_copy" => { a.drop_copy(e.id) },
+        "drop_all" => {
+            if a.confirmed(e, "Remove all offline copies?", "Your favorites stay. Downloaded images are deleted and need a network connection again.", "Remove copies") { a.drop_all_copies() }
+        },
+        "retry_failed" => {
+            for f in mut a.data.library.items { if f.copy == .Failed { f.copy = .Pending } }
+            a.pump()
+            a.save("library")
+        },
+        "add_image" => {
+            if a.dialog is .AddImages { .. } { a.dialog = .None }
+            a.cmds.push(.Pick { id: "image", accept: "image/jpeg,image/png,image/webp", image: true })
+        },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn App.on_quotes(mut a: App, e: Event) -> bool needs { Clock } {
+    match e.act {
+        "quote_find" => { a.quotes.text = e.value.clone() },
+        "quote_scope" => {
+            a.quotes.scope = e.value.clone()
+            a.quotes.selected = []
+            if e.value == "wikiquote" { a.quotes.selecting = false }
+        },
+        "quote_new" => {
+            let coll = a.settings.collection.clone()
+            if a.quotes.scope.starts_with("c:") && e.value != "use" { coll = a.quotes.scope[2..].clone() }
+            a.dialog = .EditQuote { quote: Quote { collection: coll }, error: "", use: e.value == "use" }
+        },
+        "quote_edit" => {
+            if a.data.book.find(e.id) is .Some(i) {
+                a.dialog = .EditQuote { quote: a.data.book.quotes[i].clone(), error: "", use: e.value == "use" }
+            }
+        },
+        "quote_save" => {
+            let q = Quote {
+                id: e.id.clone(), text: e.field("text"), author: e.field("author"), source: e.field("source"),
+                collection: e.field("collection"), tags: parse_tags(e.field("tags")),
+                favorite: e.field("favorite") == "true",
+            }
+            // Editing keeps what the form does not show.
+            if a.data.book.find(e.id) is .Some(i) {
+                q.url = a.data.book.quotes[i].url.clone()
+                q.language = a.data.book.quotes[i].language.clone()
+            }
+            if q.id.is_empty() { q.id = new_id("q", mut a.rng) }
+            match (try a.data.book.save(q, Clock.now_ms())) {
+                .Ok(_) => {
+                    a.dialog = .None
+                    a.save("book")
+                    if e.value == "use" || a.editor.comp.quote_id == q.id { a.use_quote(q) }
+                    a.say("Quote saved")
+                },
+                .Err(x) => {
+                    if e.id.is_empty() { q.id = "" }
+                    a.dialog = .EditQuote { quote: q, error: x.message(), use: e.value == "use" }
+                },
+            }
+        },
+        "quote_delete" => {
+            if a.confirmed(e, "Delete this quote?", "This cannot be undone.", "Delete") {
+                let _ = a.data.book.delete(e.id)
+                a.save("book")
+            }
+        },
+        "quote_favorite" => { if a.data.book.toggle_favorite(e.id) { a.save("book") } },
+        "quote_use" => {
+            if a.quote(e.id) is .Some(q) {
+                a.dialog = .None
+                a.use_quote(q)
+                a.screen = "create"
+            }
+        },
+        "wiki_start" => {
+            a.dialog = .None
+            a.screen = "quotes"
+            a.quotes.scope = "wikiquote"
+            a.quotes.selecting = false
+            a.cmds.push(.ScrollTop {})
+        },
+        "wiki_find" => { a.wiki_find(e.field("wiki")) },
+        "wiki_open" => {
+            a.wiki_open(e.id)
+            a.cmds.push(.ScrollTop {})
+        },
+        "wiki_back" => { a.wiki_back() },
+        "wiki_retry" => { if a.wiki.page.is_empty() { a.wiki_find(a.wiki.query.clone()) } else { a.wiki_open(a.wiki.page.clone()) } },
+        "quote_text" => { if a.quote(e.id) is .Some(q) {
+            a.cmds.push(.CopyText { text: q.text.clone() })
+            a.say("Copied")
+        } },
+        // Copies one remote quote, or every quote of a source, into the personal book.
+        "quote_adopt" => {
+            let rows: Vec<QuoteRow> = []
+            for r in a.data.repos {
+                for q in r.quotes {
+                    if q.id == e.id || r.id == e.id {
+                        rows.push(portable(q))
+                    }
+                }
+            }
+            for q in a.wiki.quotes { if q.id == e.id { rows.push(portable(q)) } }
+            let plan = plan_import(a.data.book, move rows)
+            let coll = a.settings.collection.clone()
+            apply_import(mut a.data.book, plan, coll, mut a.rng)
+            a.save("book")
+            a.say("Copied ${plan.rows.len()} quotes, skipped ${plan.duplicates} duplicates")
+        },
+        "select_mode" => {
+            a.quotes.selecting = !a.quotes.selecting
+            a.quotes.selected = []
+        },
+        "select" => {
+            if a.quotes.selected.contains(e.id) { a.quotes.selected.retain { s => s != e.id } } else { a.quotes.selected.push(e.id.clone()) }
+        },
+        "move_selected" => {
+            if e.value.starts_with("c:") {
+                let to: str = e.value[2..].clone()
+                for id in a.quotes.selected { if a.data.book.find(id) is .Some(i) { a.data.book.quotes[i].collection = to.clone() } }
+                a.quotes.selected = []
+                a.quotes.selecting = false
+                a.save("book")
+            }
+        },
+        "coll_new" => { a.dialog = .NameCollection { id: "", name: "", error: "" } },
+        "coll_rename" => { a.dialog = .NameCollection { id: e.id.clone(), name: a.data.book.collection_name(e.id), error: "" } },
+        "coll_save" => {
+            let id = if e.id.is_empty() { new_id("c", mut a.rng) } else { e.id.clone() }
+            match (try a.data.book.name_collection(id, e.field("name"))) {
+                .Ok(_) => {
+                    a.dialog = .None
+                    a.quotes.scope = "c:$id"
+                    a.save("book")
+                },
+                .Err(x) => { a.dialog = .NameCollection { id: e.id.clone(), name: e.field("name"), error: x.message() } },
+            }
+        },
+        "coll_drop" => { a.dialog = .DropCollection { id: e.id.clone() } },
+        "coll_delete" => {
+            a.data.book.delete_collection(e.id, e.value == "all")
+            a.quotes.scope = "all"
+            a.dialog = .None
+            if a.settings.collection == e.id { a.settings.collection = "" }
+            a.settings.random_filter.collections.retain { c => c != e.id }
+            a.save("book")
+            a.save("settings")
+        },
+        "import_pick" => { a.cmds.push(.Pick { id: "quotes", accept: QUOTE_FILES.clone(), image: false }) },
+        "import_apply" => {
+            if a.dialog is .Import { plan, .. } {
+                let p = Plan { rows: plan.rows.clone() }
+                a.dialog = .None
+                apply_import(mut a.data.book, p, e.field("dest"), mut a.rng)
+                a.save("book")
+                a.say("Imported ${p.rows.len()} quotes")
+            }
+        },
+        "export_quotes" => {
+            let ids: Vec<u64> = if e.id == "selected" {
+                let out: Vec<u64> = []
+                for id in a.quotes.selected { if a.data.book.find(id) is .Some(i) { out.push(i) } }
+                out
+            } else {
+                [i for i in 0..a.data.book.quotes.len()]
+            }
+            let csv_file = e.value == "csv"
+            a.cmds.push(.SaveText {
+                name: if csv_file { "quotes.csv" } else { "quotes.json" },
+                mime: if csv_file { "text/csv" } else { "application/json" },
+                text: if csv_file { export_csv(a.data.book, ids) } else { export_json(a.data.book, ids) },
+            })
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// The filter behind the Quotes screen.
+pub fn App.scope_filter(a: App) -> QuoteFilter {
+    let f = QuoteFilter { text: a.quotes.text.clone(), favorites: a.quotes.scope == "favorites" }
+    if a.quotes.scope.starts_with("c:") { f.collections = [a.quotes.scope[2..].clone()] }
+    f
+}
+
+/// A quote without its id, for copying it into the personal book.
+priv fn portable(q: Quote) -> QuoteRow {
+    QuoteRow { text: q.text.clone(), author: q.author.clone(), source: q.source.clone(), url: q.url.clone(), language: q.language.clone(), tags: q.tags.clone() }
+}
+
+priv fn App.on_file(mut a: App, e: Event) needs { Clock } {
+    let name = e.field("name")
+    match e.id {
+        "quotes" => {
+            match (try read_quotes(name, e.value)) {
+                .Ok(rows) => { a.dialog = .Import { name, plan: plan_import(a.data.book, move rows) } },
+                .Err(x) => { a.say(x.message()) },
+            }
+        },
+        "repo_file" => { a.repo_file("", name, e.value) },
+        "backup" => {
+            match (try read_backup(e.value)) {
+                .Ok(b) => { a.dialog = .Restore { backup: b } },
+                .Err(x) => { a.say(x.message()) },
+            }
+        },
+        _ => {
+            let (kind, rest) = split_id(e.id)
+            if kind == "repo" { a.repo_file(rest, name, e.value) }
+        },
+    }
+}
+
+priv fn App.on_editor(mut a: App, e: Event) -> bool needs { Clock } {
+    match e.act {
+        "tab" => { a.editor.tab = e.id.clone() },
+        "style" => {
+            let c = a.editor.comp.clone()
+            if !set_style(mut c, e.id, e.value) { return false }
+            a.editor.comp = move c
+            a.save("editor")
+        },
+        "place" => {
+            a.editor.comp.style.x = bound(std.num.parse_f64(e.field("x")) ?? 0.5, 0.0, 1.0)
+            a.editor.comp.style.y = bound(std.num.parse_f64(e.field("y")) ?? 0.5, 0.0, 1.0)
+            a.editor.comp.style.align = if a.editor.comp.style.x < 0.25 { "left" } else if a.editor.comp.style.x > 0.75 { "right" } else { "center" }
+            a.save("editor")
+        },
+        "drag" => {
+            a.drag_text(std.num.parse_f64(e.field("dx")) ?? 0.0, std.num.parse_f64(e.field("dy")) ?? 0.0,
+                std.num.parse_f64(e.field("near_x")) ?? 0.0, std.num.parse_f64(e.field("near_y")) ?? 0.0)
+        },
+        "drag_end" => {
+            a.editor.pull = .None
+            a.editor.guide_x = .None
+            a.editor.guide_y = .None
+            a.save("editor")
+        },
+        "soft_note" => {
+            let size = (a.editor.report.scale * 100.0 + 0.5).to_u64()
+            a.say("This image is enlarged to $size% at this output size and will look soft. Choose a smaller size or a larger image.")
+        },
+        "preview_open" => { a.editor.full = true },
+        "preview_close" => { a.editor.full = false },
+        "size" => {
+            let parts = e.value.split("x")
+            if parts.len() == 2 {
+                let _ = a.set_size((std.num.parse_u64(parts[0]) ?? 0).to_u32(), (std.num.parse_u64(parts[1]) ?? 0).to_u32())
+            }
+        },
+        "size_custom" => {
+            let w = std.num.min(std.num.parse_u64(e.field("w").trim()) ?? 0, 100000).to_u32()
+            let h = std.num.min(std.num.parse_u64(e.field("h").trim()) ?? 0, 100000).to_u32()
+            let _ = a.set_size(w, h)
+        },
+        "reset" => { a.reset_style(e.id) },
+        "random_wallpaper" => { let _ = a.random_wallpaper() },
+        "random_quote" => { let _ = a.random_quote() },
+        "random_both" => {
+            let _ = a.random_wallpaper()
+            let _ = a.random_quote()
+        },
+        "lock" => {
+            if e.id == "quote" { a.editor.lock_quote = !a.editor.lock_quote } else { a.editor.lock_wallpaper = !a.editor.lock_wallpaper }
+            a.save("editor")
+        },
+        "random_source" => {
+            if e.id == "quote" { a.settings.random_quote = e.value.clone() } else { a.settings.random_wallpaper = e.value.clone() }
+            a.save("settings")
+        },
+        "random_favorites" => {
+            a.settings.random_filter.favorites = e.value == "true"
+            a.save("settings")
+        },
+        "random_collection" => {
+            toggle(mut a.settings.random_filter.collections, e.id)
+            a.save("settings")
+        },
+        "random_tag" => {
+            toggle(mut a.settings.random_filter.tags, e.id)
+            a.save("settings")
+        },
+        "pick_wallpaper" => { a.dialog = .PickWallpaper {} },
+        "pick_quote" => { a.dialog = .PickQuote { text: "" } },
+        "pick_find" => { a.dialog = .PickQuote { text: e.value.clone() } },
+        "wallpaper_none" => {
+            a.editor.comp.wallpaper = .None
+            a.editor.comp.backdrop.kind = "gradient"
+            a.dialog = .None
+            a.save("editor")
+        },
+        // The wallpaper stays, so Background can bring it back.
+        "gradient" => {
+            a.editor.comp.backdrop.kind = "gradient"
+            a.editor.tab = "image"
+            a.dialog = .None
+            a.save("editor")
+        },
+        "gradient_use" => {
+            for f in FADES {
+                if f.id == e.id {
+                    a.editor.comp.backdrop = Backdrop { kind: "gradient", from: f.from.clone(), to: f.to.clone(), angle: a.editor.comp.backdrop.angle }
+                    a.save("editor")
+                }
+            }
+        },
+        "quote_none" => {
+            a.editor.comp.quote_id = ""
+            a.editor.comp.quote = ""
+            a.editor.comp.author = ""
+            a.editor.comp.quote_url = ""
+            a.editor.comp.quote_source = ""
+            a.dialog = .None
+            a.save("editor")
+        },
+        "recent" => {
+            if a.recents.get_cloned(std.num.parse_u64(e.id) ?? std.u64.MAX) is .Some(c) {
+                a.dialog = .None
+                a.reopen(c)
+            }
+        },
+        "keep" => { a.keep() },
+        "saved" => {
+            a.screen = "images"
+            a.images.saved = true
+            a.dialog = .None
+            a.cmds.push(.ScrollTop {})
+        },
+        "saved_open" => {
+            if a.data.saved.find_index({ s => s.id == e.id }) is .Some(i) {
+                let c = a.data.saved[i].comp.clone()
+                a.dialog = .None
+                a.reopen(c)
+            }
+        },
+        "saved_delete" => {
+            if a.confirmed(e, "Delete this saved wallpaper?", "The image and the quote stay in the app.", "Delete") {
+                a.data.saved.retain { s => s.id != e.id }
+                a.save("saved")
+            }
+        },
+        "filename" => { a.editor.filename = safe_filename(e.value) },
+        "format" => {
+            a.settings.format = e.value.clone()
+            a.settings = a.settings.normalized()
+            a.save("settings")
+        },
+        "quality" => {
+            a.settings.quality = bound(std.num.parse_f64(e.value) ?? 92.0, 40.0, 100.0).to_u32()
+            a.save("settings")
+        },
+        "set_wallpaper" => { if !a.host.targets.is_empty() { a.dialog = .SetWallpaper {} } },
+        "export" => { a.export(e.value) },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn toggle(mut list: Vec<str>, id: str) {
+    if list.contains(id) { list.retain { x => x != id } } else { list.push(id.clone()) }
+}
+
+priv fn App.on_settings(mut a: App, e: Event) -> bool needs { Clock } {
+    match e.act {
+        "theme" => {
+            a.settings.theme = e.value.clone()
+            a.settings = a.settings.normalized()
+            a.cmds.push(.Theme { name: a.settings.theme.clone() })
+            a.save("settings")
+        },
+        "set" => {
+            match e.id {
+                "collection" => { a.settings.collection = e.value.clone() },
+                "max_megapixels" => { a.settings.max_megapixels = bound(std.num.parse_f64(e.value) ?? 24.0, 4.0, 60.0).to_u32() },
+                "wikiquote" => {
+                    a.settings.wikiquote_enabled = e.value == "true"
+                    if !a.settings.wikiquote_enabled {
+                        a.wiki_back()
+                        a.wiki = WikiView { seq: a.wiki.seq }
+                        if a.quotes.scope == "wikiquote" { a.quotes.scope = "all" }
+                    }
+                },
+                _ => { return false },
+            }
+            a.settings = a.settings.normalized()
+            a.save("settings")
+        },
+        "repo_new" => { a.dialog = .AddRepo { kind: if e.id == "quotes" { .Quotes } else { .Wallpapers }, url: "", error: "" } },
+        "repo_add" => { a.add_repo(if e.id == "quotes" { .Quotes } else { .Wallpapers }, e.field("url"), e.field("name"), e.field("alt") == "true") },
+        "repo_file" => { a.cmds.push(.Pick { id: "repo_file", accept: QUOTE_FILES.clone(), image: false }) },
+        "schema" => { a.dialog = .Schema {} },
+        "schema_save" => {
+            let (name, mime, text) = match e.id {
+                "csv" => ("quotes-example.csv", "text/csv", QUOTES_SAMPLE_CSV),
+                "schema" => ("quotes.schema.json", "application/json", QUOTES_JSON_SCHEMA),
+                _ => ("quotes-example.json", "application/json", QUOTES_SAMPLE),
+            }
+            a.cmds.push(.SaveText { name: name.clone(), mime: mime.clone(), text: text.clone() })
+        },
+        "repo_refresh" => { a.refresh_repo(e.id) },
+        "repo_toggle" => {
+            if a.repo(e.id) is .Some(i) {
+                a.data.repos[i].enabled = !a.data.repos[i].enabled
+                a.save("repos")
+                a.list_images()
+                if a.data.repos[i].enabled && a.data.repos[i].is_folder() { a.scan(e.id, false) }
+            }
+        },
+        "repo_remove" => {
+            if a.repo(e.id) is .Some(i) { if a.data.repos[i].is_included() { return true } }
+            let body: str = "Favorites and quotes you copied from it stay."
+            let from = "repo:${e.id}"
+            if a.saved_uses(|w: Wallpaper| -> bool { w.provider == from && w.on_phone() && !a.is_offline(w.id) }) { body.push(" Saved wallpapers with images from this folder will lose them.") }
+            if a.confirmed(e, "Remove this source?", body, "Remove") {
+                if a.repo(e.id) is .Some(i) { a.drop_folder(i) }
+                a.data.repos.retain { r => r.id != e.id }
+                if a.images.source == "repo:${e.id}" { a.images.source = "all" }
+                if a.settings.random_wallpaper == "repo:${e.id}" { a.settings.random_wallpaper = "all" }
+                if a.settings.random_quote == "repo:${e.id}" { a.settings.random_quote = "mine" }
+                a.save("repos")
+                a.save("settings")
+                a.list_images()
+            }
+        },
+        "repo_cut" => { if a.repo(e.id) is .Some(i) { a.dialog = .CutQuotes { id: e.id.clone(), text: a.data.repos[i].cut.clone(), error: "" } } },
+        "repo_cut_save" => { a.set_cut(e.id, e.field("cut")) },
+        "repo_alt" => { a.switch_alt(e.id) },
+        "repo_random" => { a.draw_from(e.id) },
+        "clear_cache" => {
+            a.cmds.push(.ClearCache { all: true })
+            a.say("Cache cleared")
+        },
+        "backup" => {
+            let day = std.time.format_date(std.time.civil_from_days((Clock.now_ms() / 86_400_000).to_i64()))
+            let b = Backup {
+                created: day.clone(), book: a.data.book.clone(), library: a.data.library.clone(), repos: a.stored_repos(),
+                settings: a.settings.clone(), saved: [s.portable() for s in a.data.saved],
+            }
+            // Images and folders of this phone cannot be reached from another one.
+            b.library.items.retain { f => !f.wallpaper.on_phone() }
+            b.repos.retain { r => !r.is_folder() }
+            a.cmds.push(.SaveText { name: "quotewall-backup-$day.json", mime: "application/json", text: std.json.encode_pretty(b) })
+        },
+        "restore_pick" => { a.cmds.push(.Pick { id: "backup", accept: ".json", image: false }) },
+        "restore" => {
+            if a.dialog is .Restore { backup } {
+                let b = backup.clone()
+                a.dialog = .None
+                if e.value == "replace" {
+                    let ids: Vec<str> = [f.wallpaper.id.clone() for f in a.data.library.items]
+                    a.cmds.push(.DropImages { ids })
+                    for i in 0..a.data.repos.len() { a.drop_folder(i) }
+                    a.data = UserData { book: b.book.clone(), library: b.library.clone(), repos: b.repos.clone(), saved: b.saved.clone() }
+                    a.settings = b.settings.clone()
+                    a.save("settings")
+                    a.cmds.push(.Theme { name: a.settings.theme.clone() })
+                } else {
+                    merge_backup(mut a.data, b)
+                }
+                a.add_included()
+                a.images = ImagesView {}
+                a.list_images()
+                for k in ["book", "library", "repos", "saved"] { a.save(k) }
+                a.say("Backup restored")
+            }
+        },
+        "licenses" => { a.dialog = .Licenses {} },
+        _ => { return false },
+    }
+    true
+}

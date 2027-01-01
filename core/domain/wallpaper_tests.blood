@@ -1,0 +1,98 @@
+namespace qw
+
+pub fn test_wallpaper(id: str, w: u32, h: u32) -> Wallpaper {
+    Wallpaper {
+        id: id.clone(), provider: "commons", pid: id.clone(), title: "Title $id", width: w, height: h, license: "CC BY 4.0",
+        thumb: "https://upload.wikimedia.org/thumb/a/$id.jpg/330px-$id.jpg", original: "https://upload.wikimedia.org/a/$id.jpg",
+    }
+}
+
+test "favoriting twice keeps one entry and its date" {
+    let l = Library {}
+    assert l.add(test_wallpaper("a", 10, 20), 5)
+    assert !l.add(test_wallpaper("a", 10, 20), 9)
+    assert l.items.len() == 1
+    assert l.items[0].added == 5
+}
+
+test "any sequence of adds and removes leaves unique ids" {
+    verify.property(seed: 11, trials: 150) { mut t =>
+        let l = Library {}
+        let model: Vec<str> = []
+        for i in 0..t.pick(30) {
+            let id = "w${t.pick(6)}"
+            if t.bool() {
+                let added = l.add(test_wallpaper(id, 10, 10), i)
+                if added == model.contains(id) { return false }
+                if added { model.push(id) }
+            } else {
+                if l.remove(id) != model.contains(id) { return false }
+                model.retain { m => m != id }
+            }
+        }
+        if l.items.len() != model.len() { return false }
+        for i in 0..model.len() { if l.items[i].wallpaper.id != model[i] { return false } }
+        true
+    }
+}
+
+test "removing the local copy keeps every other field" {
+    let l = Library {}
+    let _ = l.add(test_wallpaper("a", 10, 20), 5)
+    let before = l.items[0].clone()
+    assert l.set_copy("a", .Offline, 900, "")
+    assert l.usage() == (1, 900)
+    assert l.set_copy("a", .Remote, 0, "")
+    assert l.items[0] == before
+    assert l.usage() == (0, 0)
+    assert !l.set_copy("missing", .Offline, 1, "")
+}
+
+test "licenses: only four families and own images are usable" {
+    let good: [(str, License); 12] = [
+        ("CC0", .Cc0), ("CC0-1.0", .Cc0), ("cc-zero", .Cc0), ("Public domain", .PublicDomain), ("pd-old-100", .PublicDomain),
+        ("CC BY 4.0", .CcBy), ("cc-by-3.0", .CcBy), ("CC-BY", .CcBy), ("CC BY-SA 4.0", .CcBySa), ("cc-by-sa-2.5", .CcBySa),
+        ("own", .Own), ("CC-PDM-1.0", .PublicDomain),
+    ]
+    for g in good {
+        assert License.parse(g.0) == g.1
+        assert g.1.usable()
+    }
+    for bad in ["", "CC BY-NC 4.0", "CC BY-ND 4.0", "cc-by-nc-sa-4.0", "GFDL", "All rights reserved", "Fair use", "cc-bye", "unknown", "pdx"] {
+        assert !License.parse(bad).usable()
+    }
+    assert License.CcBySa.needs_credit()
+    assert !License.Cc0.needs_credit()
+}
+
+test "orientation treats five percent as square" {
+    assert orientation(1000, 1000) == .Square
+    assert orientation(1049, 1000) == .Square
+    assert orientation(1060, 1000) == .Landscape
+    assert orientation(1080, 1920) == .Portrait
+}
+
+test "favorites filter, the newest first" {
+    let l = Library {}
+    let _ = l.add(test_wallpaper("b", 100, 200), 1)
+    let _ = l.add(test_wallpaper("a", 400, 200), 2)
+    let _ = l.add(test_wallpaper("c", 300, 300), 3)
+    assert l.select("", "any") == [2, 1, 0]
+    assert l.select("", "portrait") == [0]
+    assert l.select("title A", "any") == [1]
+}
+
+test "credit falls back to title, author and license" {
+    let w = Wallpaper { title: "Lake", author: "Kim", license: "CC BY 4.0" }
+    assert w.credit() == "\"Lake\" by Kim, CC BY 4.0"
+    w.attribution = "As requested"
+    assert w.credit() == "As requested"
+    assert Wallpaper { license: "CC0" }.credit() == "\"Untitled\" by Unknown author, CC0"
+}
+
+test "library survives JSON" {
+    let l = Library {}
+    let _ = l.add(test_wallpaper("å\"\\", 10, 20), 5)
+    let _ = l.set_copy("å\"\\", .Failed, 3, "No \"space\"")
+    assert (std.json.decode<Library>(std.json.encode(l)) ?? Library {}) == l
+}

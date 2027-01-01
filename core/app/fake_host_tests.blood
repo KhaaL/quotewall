@@ -1,0 +1,120 @@
+/// An in-memory host for tests: it stores documents and answers commands the way
+/// `Engine.java` does, without a phone.
+namespace qw
+
+pub struct FakeHost {
+    pub app: App
+    pub docs: Vec<Pair> = []
+    /// Ids of images on this device.
+    pub images: Vec<str> = []
+    pub sent: Vec<Cmd> = []
+    /// Answer to every request. Empty means the network is down.
+    pub answer: str = ""
+    /// Leaves requests unanswered, for tests that send the answers themselves.
+    pub hold: bool = false
+    /// Failure code for every download. Empty means success.
+    pub download_error: str = ""
+    /// Answer to every reading of a folder. Empty means that it cannot be opened.
+    pub folder: str = ""
+    /// The quotes file inside the app. Empty means none.
+    /// The other quotes and the sample wallpapers inside the app. Empty means none.
+    pub classics: str = ""
+    pub samples: str = ""
+}
+
+pub fn FakeHost.new() -> FakeHost { FakeHost { app: provide { Entropy.Fixed } { App.new() } } }
+
+/// Sends one event and answers the commands it causes, and theirs, until none are left.
+pub fn FakeHost.send(mut h: FakeHost, e: Event) -> bool {
+    let known = provide { Clock.Fixed } { h.app.send(e) }
+    let queue = h.app.take_cmds()
+    let rounds: u64 = 0
+    while rounds < queue.len() && rounds < 500 {
+        let c = queue[rounds].clone()
+        rounds += 1
+        h.sent.push(c.clone())
+        for reply in h.reply(c) {
+            let _ = provide { Clock.Fixed } { h.app.send(reply) }
+            for more in h.app.take_cmds() { queue.push(more.clone()) }
+        }
+    }
+    known
+}
+
+pub fn FakeHost.act(mut h: FakeHost, act: str, id: str = "", value: str = "") -> bool {
+    h.send(Event { act: act.clone(), id: id.clone(), value: value.clone() })
+}
+
+pub fn FakeHost.submit(mut h: FakeHost, act: str, id: str, fields: Vec<Pair>) -> bool {
+    h.send(Event { act: act.clone(), id: id.clone(), fields: fields.clone() })
+}
+
+/// Starts the app from the stored documents, like opening the page.
+pub fn FakeHost.boot(mut h: FakeHost) {
+    h.app = provide { Entropy.Fixed } { App.new() }
+    let docs = h.docs.clone()
+    for p in [("classics", h.classics.clone()), ("wallpapers", h.samples.clone())] { docs.push(Pair { k: p.0.clone(), v: p.1.clone() }) }
+    let _ = h.submit("boot", "", docs)
+}
+
+pub fn FakeHost.doc(h: FakeHost, key: str) -> str {
+    for d in h.docs { if d.k == key { return d.v.clone() } }
+    ""
+}
+
+priv fn FakeHost.reply(mut h: FakeHost, c: Cmd) -> Vec<Event> {
+    match c {
+        .Http { id, .. } => {
+            if h.hold { return [] }
+            if h.answer.is_empty() { return [Event { act: "http_err", id: id.clone(), value: "network" }] }
+            [Event { act: "http_ok", id: id.clone(), value: h.answer.clone() }]
+        },
+        .Save { key, value } => {
+            h.docs.retain { d => d.k != key }
+            h.docs.push(Pair { k: key.clone(), v: value.clone() })
+            []
+        },
+        .Download { id, .. } => {
+            if !h.download_error.is_empty() { return [Event { act: "dl_err", id: id.clone(), value: h.download_error.clone() }] }
+            if !h.images.contains(id) { h.images.push(id.clone()) }
+            [Event { act: "dl_ok", id: id.clone(), n: 1000.0, fields: [Pair { k: "w", v: "1200" }, Pair { k: "h", v: "1600" }, Pair { k: "mime", v: "image/png" }] }]
+        },
+        .ScanFolder { id, .. } => {
+            if h.hold { return [] }
+            if h.folder.is_empty() { return [Event { act: "folder_err", id: id.clone(), value: "missing" }] }
+            [Event { act: "folder_ok", id: id.clone(), value: h.folder.clone() }]
+        },
+        .DropImages { ids } => {
+            h.images.retain { i => !ids.contains(i) }
+            []
+        },
+        .Render { seq, .. } => [Event { act: "rendered", n: seq.to_f64(), value: "{\"w\":1080,\"h\":2400,\"scale\":0.5,\"bw\":0.5,\"bh\":0.1}" }],
+        .Export { name, to, .. } => [Event { act: "export_stage", value: "Drawing" }, Event { act: "export_ok", id: name.clone(), value: to.clone(), n: 5000.0 }],
+        _ => [],
+    }
+}
+
+/// A running app with two quotes.
+pub fn ready_host() -> FakeHost {
+    let h = FakeHost.new()
+    h.boot()
+    for t in ["First", "Second"] { let _ = h.submit("quote_save", "", [Pair { k: "text", v: t.clone() }]) }
+    h
+}
+
+/// A running app with two quotes and an image list `list` of three images, `repo-list:1` to `repo-list:3`.
+pub fn stocked_host() -> FakeHost {
+    let h = ready_host()
+    let r = Repo { id: "list", kind: .Wallpapers, url: "https://x.org/list.json", name: "List" }
+    for i in 1..4u64 {
+        r.wallpapers.push(Wallpaper {
+            id: "repo-list:$i", provider: "repo:list", pid: "$i", title: "P$i", thumb: "https://x.org/t$i.jpg", preview: "https://x.org/$i.jpg",
+            original: "https://x.org/$i.jpg", width: 4000, height: 6000, author: "Ann", license: "CC BY 4.0",
+        })
+    }
+    h.app.data.repos.push(move r)
+    h.app.save("repos")
+    h.app.list_images()
+    let _ = h.act("close")
+    h
+}

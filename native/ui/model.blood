@@ -1,0 +1,402 @@
+/// What the screen needs beyond `qw.App`: text being typed, open menus, folded sections and the
+/// pictures on the graphics card.
+namespace qw.native
+
+@derive(Eq)
+pub struct Choice {
+    pub value: str
+    pub label: str
+    pub group: str = ""
+}
+
+/// A sheet that picks one value for an event.
+pub enum Menu {
+    None
+    List { title: str, act: str, id: str, cur: str, items: Vec<Choice> }
+    Color { title: str, id: str }
+}
+
+pub enum Msg {
+    /// Sends an event to the core.
+    Act { act: str, id: str, value: str }
+    /// Sends an event with the text fields and choices on screen.
+    Submit { act: str, id: str, value: str }
+    Place { x: str, y: str }
+    /// Moves the quote by a pointer position given as fractions of the preview. `far` is the
+    /// distance in dp from where the finger went down.
+    /// The text snaps to lines within `near_x` and `near_y`, also fractions.
+    Drag { x: f32, y: f32, far: f32, start: bool, near_x: f32, near_y: f32 }
+    /// `lifted` is false when Android took the touch away.
+    DragEnd { lifted: bool }
+    /// Shows the preview on the whole screen.
+    Full
+    Open { menu: Menu }
+    Choose { value: str }
+    Shut
+    Fold { key: str }
+    /// Sets a dialog value that is not a text field.
+    Put { key: str, value: str }
+    Link { url: str }
+    MoreQuotes
+    Back
+}
+
+/// Requests to the phone that the core does not know about.
+@derive(std.Json, Eq)
+pub enum Want {
+    /// Reads and scales a picture, from `alt` when `url` fails and `alt` is not empty. Answers through `Native.picture` or `Native.no_picture`.
+    Picture { key: str, id: str, url: str, alt: str, offline: bool, w: u32, h: u32, fill: bool }
+    /// Draws a composition in a box of `w` by `h`. Answers like `Picture`.
+    Drawing { key: str, spec: str, src: qw.SourceRef, w: u32, h: u32 }
+    Link { url: str }
+    Licenses {}
+    /// Colors of the system bars.
+    Bars { dark: bool }
+}
+
+pub struct Field {
+    pub name: str
+    /// A field starts over when this changes.
+    pub stamp: str
+    /// Event sent on every edit. Empty for fields that wait for a button.
+    pub live: str = ""
+    /// Event sent by the keyboard's action key. Empty closes the keyboard.
+    pub go: str = ""
+    pub edit: ui.android.Editor
+}
+
+@derive(Copy, Eq)
+pub enum PicState { Loading, Ready, Failed }
+
+pub struct Pic {
+    pub key: str
+    pub image: ui.ImageId
+    pub w: f32
+    pub h: f32
+    pub bytes: u64
+    pub state: PicState
+    /// What `Native.no_picture` was told.
+    pub why: str = ""
+    /// The last time it was on screen.
+    pub used: u64
+}
+
+pub struct Native {
+    pub app: qw.App
+    /// The phone's own setting, used by the theme `system`.
+    pub night: bool = false
+    pub look: Look = LIGHT
+    pub size: ui.Size = ui.Size { w: 400.0, h: 800.0 }
+    pub density: f32 = 2.0
+    pub edges: ui.android.Insets = ui.android.Insets.zero()
+    /// The system's curve from sp to dp.
+    pub curve: Vec<u8> = []
+    pub menu: Menu = .None
+    pub unfolded: Vec<str> = []
+    pub fields: Vec<Field> = []
+    pub form: Vec<qw.Pair> = []
+    pub form_stamp: str = ""
+    pub pics: Vec<Pic> = []
+    pub clock: u64 = 0
+    /// Rows of the picture grid that are on screen.
+    pub first: u64 = 0
+    pub last: u64 = 6
+    pub quote_limit: u64 = QUOTE_STEP
+    pub scrolls: u64 = 0
+    pub grab_x: f32 = 0.0
+    pub grab_y: f32 = 0.0
+    /// The finger on the preview went further than a tap does.
+    pub dragging: bool = false
+    /// The system bars were last asked to suit a dark page.
+    pub bars: bool = false
+    pub queue: Vec<qw.Event> = []
+    pub wants: Vec<Want> = []
+    /// Image ids to free on the graphics card.
+    pub freed: Vec<ui.ImageId> = []
+}
+
+/// A finger that moves less than this many dp taps.
+pub const TAP_REACH: f32 = 8.0
+
+pub const QUOTE_STEP: u64 = 60
+/// Blood's Android host keeps 16 MiB of pixels: up to 7 for the preview, and 9 for the others.
+pub const TILE_BUDGET: u64 = 9_000_000
+
+pub fn Native.new(move app: qw.App) -> Native {
+    let m = Native { app: move app }
+    m.app.editor.tab = "pick"
+    m
+}
+
+// ---- Messages ----
+
+impl ui.App<Msg> for Native {
+    fn draw(m: Native, mut v: ui.View<Msg>) { m.page(mut v) }
+    fn on(mut m: Native, msg: Msg, mut cmds: ui.Cmds<Msg>) { m.take(msg, mut cmds) }
+}
+
+pub fn event(act: str, id: str = "", value: str = "") -> qw.Event {
+    qw.Event { act: act.clone(), id: id.clone(), value: value.clone() }
+}
+
+fn Native.take(mut m: Native, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Act { act, id, value } => {
+            // The file name is read when it is needed.
+            if act == "export" || act == "set_wallpaper" { m.queue.push(event("filename", "", m.text("filename"))) }
+            if act == "licenses_text" { m.wants.push(.Licenses {}) } else { m.queue.push(event(act, id, value)) }
+        },
+        .Submit { act, id, value } => {
+            let e = event(act, id, value)
+            for f in m.fields { e.fields.push(qw.Pair { k: f.name.clone(), v: f.edit.value.clone() }) }
+            for p in m.form { e.fields.push(p.clone()) }
+            m.queue.push(move e)
+            cmds.focus(ui.Id.none())
+        },
+        .Place { x, y } => { m.queue.push(qw.Event { act: "place", fields: [qw.Pair { k: "x", v: x.clone() }, qw.Pair { k: "y", v: y.clone() }] }) },
+        .Drag { x, y, far, start, near_x, near_y } => {
+            if start { m.dragging = false }
+            if m.dragging {
+                let dx = (x - m.grab_x).to_f64()
+                let dy = (y - m.grab_y).to_f64()
+                m.queue.push(qw.Event { act: "drag", fields: [qw.Pair { k: "dx", v: "$dx" }, qw.Pair { k: "dy", v: "$dy" }, qw.Pair { k: "near_x", v: "$near_x" }, qw.Pair { k: "near_y", v: "$near_y" }] })
+            }
+            if far > TAP_REACH { m.dragging = true }
+            m.grab_x = x
+            m.grab_y = y
+        },
+        .DragEnd { lifted } => {
+            if m.dragging { m.queue.push(event("drag_end")) } else if lifted { m.show_full(mut cmds) }
+            m.dragging = false
+        },
+        .Full => m.show_full(mut cmds),
+        .Open { menu } => {
+            m.menu = menu.clone()
+            cmds.focus(ui.Id.none())
+        },
+        .Choose { value } => {
+            if m.menu is .List { act, id, cur, .. } {
+                if value == cur {
+                    // Nothing changes.
+                } else if act == "put" {
+                    put(mut m.form, id, value)
+                } else {
+                    m.queue.push(event(act, id, value))
+                }
+            }
+            m.menu = .None
+        },
+        .Shut => { m.menu = .None },
+        .Fold { key } => { if m.unfolded.contains(key) { m.unfolded.retain { k => k != key } } else { m.unfolded.push(key.clone()) } },
+        .Put { key, value } => { put(mut m.form, key, value) },
+        .Link { url } => { if !qw.safe_url(url).is_empty() { m.wants.push(.Link { url: qw.safe_url(url) }) } },
+        .MoreQuotes => { m.quote_limit += QUOTE_STEP },
+        .Back => m.back(),
+    }
+}
+
+priv fn Native.show_full(mut m: Native, mut cmds: ui.Cmds<Msg>) {
+    m.queue.push(event("preview_open"))
+    cmds.focus(ui.Id.none())
+}
+
+/// Whether the preview covers the screen.
+pub fn Native.full(m: Native) -> bool { m.app.screen == "create" && m.app.editor.full }
+
+fn put(mut form: Vec<qw.Pair>, key: str, value: str) {
+    for p in mut form {
+        if p.k == key {
+            p.v = value.clone()
+            return
+        }
+    }
+    form.push(qw.Pair { k: key.clone(), v: value.clone() })
+}
+
+/// Closes the topmost layer: a menu, a dialog, the full-screen preview, then any place but Images.
+pub fn Native.back(mut m: Native) {
+    if !(m.menu is .None) {
+        m.menu = .None
+    } else if m.app.dialog != .None {
+        m.queue.push(event("close"))
+    } else if m.full() {
+        m.queue.push(event("preview_close"))
+    } else if m.app.screen == "quotes" && m.app.quotes.scope == "wikiquote" && !m.app.wiki.page.is_empty() {
+        m.queue.push(event("wiki_back"))
+    } else if m.app.screen != "images" || m.app.images.saved {
+        m.queue.push(event("go", "images"))
+    }
+}
+
+/// Whether Back does something here. Otherwise Android closes the app.
+pub fn Native.can_back(m: Native) -> bool { !(m.menu is .None) || m.app.dialog != .None || m.app.screen != "images" || m.app.images.saved }
+
+/// Hands queued events to the core and brings fields, colors and pictures up to date.
+pub fn Native.run(mut m: Native) needs { qw.Clock } {
+    while !m.queue.is_empty() {
+        for e in std.mem.take(mut m.queue) {
+            let screen = m.app.screen.clone()
+            let _ = m.app.send(e)
+            if e.act == "filename" { m.refill("filename", m.app.editor.filename.clone()) }
+            if m.app.screen != screen { m.menu = .None }
+            if e.act is "quote_scope" | "quote_find" | "wiki_open" | "wiki_back" { m.quote_limit = QUOTE_STEP }
+        }
+    }
+    m.settle()
+}
+
+// ---- Appearance ----
+
+pub fn Native.dark(m: Native) -> bool { m.app.settings.theme == "dark" || m.app.settings.theme == "system" && m.night }
+
+/// A text size in dp for `sp` under the phone's font setting.
+pub fn Native.sp(m: Native, sp: f32) -> f32 { ui.android.scaled_size(m.curve.view_of(), sp) }
+
+/// Follows the state after any change.
+pub fn Native.settle(mut m: Native) {
+    let look = if m.dark() { DARK } else { LIGHT }
+    // The full-screen preview lies on black.
+    let bars = look.dark || m.full()
+    if bars != m.bars { m.wants.push(.Bars { dark: bars }) }
+    m.bars = bars
+    m.look = look
+    m.settle_fields()
+    m.settle_pictures()
+}
+
+// ---- Text fields ----
+
+struct Need {
+    name: str
+    stamp: str = ""
+    value: str = ""
+    live: str = ""
+    go: str = ""
+    hint: str = ""
+    board: ui.android.Keyboard = .Text
+    big: bool = false
+}
+
+priv fn Native.needs(m: Native) -> Vec<Need> {
+    let a = m.app
+    let out: Vec<Need> = []
+    match a.dialog {
+        .EditQuote { quote: q, .. } => {
+            let s = "quote:${q.id}"
+            out.push(Need { name: "text", stamp: s.clone(), value: q.text.clone(), board: .Message, big: true })
+            out.push(Need { name: "author", stamp: s.clone(), value: q.author.clone() })
+            out.push(Need { name: "source", stamp: s.clone(), value: q.source.clone() })
+            out.push(Need { name: "tags", stamp: s, value: std.text.join(q.tags, ", ") })
+            return out
+        },
+        .NameCollection { id, name, .. } => { return [Need { name: "name", stamp: "coll:$id", value: name.clone(), go: "coll_save" }] },
+        .CutQuotes { id, text, .. } => { return [Need { name: "cut", stamp: "cut:$id", value: text.clone(), hint: "Says Ann; Photo by", go: "repo_cut_save" }] },
+        .AddRepo { kind, url, .. } => {
+            return [Need { name: "url", stamp: "repo", value: url.clone(), hint: if kind == .Quotes { "@name@server or https://" } else { "https://" }, board: .Link }, Need { name: "name", stamp: "repo" }]
+        },
+        .AddImages { urls, .. } => { return [Need { name: "urls", stamp: "urls", value: urls.clone(), hint: "https://", board: .Message, big: true }] },
+        .PickQuote { text } => { return [Need { name: "pick", value: text.clone(), live: "pick_find", hint: "Search quotes" }] },
+        _ => {},
+    }
+    match a.screen {
+        "quotes" => if a.quotes.scope == "wikiquote" && a.wiki.page.is_empty() { out.push(Need { name: "wiki", stamp: "wiki", value: a.wiki.query.clone(), go: "wiki_find", hint: "Person, topic or work" }) } else { out.push(Need { name: "quotes", value: a.quotes.text.clone(), live: "quote_find", hint: "Search quotes" }) },
+        "create" => {
+            let st = a.editor.comp.style
+            if a.editor.tab == "export" {
+                out.push(Need { name: "filename", stamp: "file", value: a.editor.filename.clone(), board: .Plain })
+                out.push(Need { name: "w", stamp: "${st.width}", value: "${st.width}", board: .Number })
+                out.push(Need { name: "h", stamp: "${st.height}", value: "${st.height}", board: .Number, go: "size_custom" })
+            }
+        },
+        "settings" => {},
+        _ => { out.push(Need { name: "query", value: a.images.query.clone(), live: "find", hint: "Search images" }) },
+    }
+    out
+}
+
+priv fn Native.settle_fields(mut m: Native) {
+    let needs = m.needs()
+    m.fields.retain { f => needs.find_index({ n => n.name == f.name && n.stamp == f.stamp }).is_some() }
+    for n in needs {
+        match m.fields.find_index({ f => f.name == n.name }) {
+            // The core changed the value by itself, such as clearing a search.
+            .Some(i) => { if !n.live.is_empty() && m.fields[i].edit.value != n.value { m.refill(n.name, n.value) } },
+            .None => {
+                let e = ui.android.Editor {
+                    value: n.value.clone(), placeholder: if n.hint.is_empty() { " " } else { n.hint.clone() }, keyboard: n.board,
+                    action: if n.big { .Newline } else if n.live.is_empty() && n.go != "wiki_find" { .Done } else { .Search },
+                    height: if n.big { 132.0 } else { 48.0 }, max_height: 220.0,
+                }
+                let end = n.value.len()
+                e.selection = ui.FieldSelection { anchor: end, caret: end }
+                m.fields.push(Field { name: n.name.clone(), stamp: n.stamp.clone(), live: n.live.clone(), go: n.go.clone(), edit: move e })
+            },
+        }
+    }
+    let ink = m.look.ink
+    let soft = m.look.soft
+    let accent = m.look.accent
+    let size = m.sp(16.0)
+    for f in mut m.fields {
+        // Blood draws the hint of a field without focus in the text color.
+        f.edit.rgb = if f.edit.value.is_empty() { soft } else { ink }
+        f.edit.hint_rgb = soft
+        f.edit.caret_rgb = .Some(accent)
+        f.edit.size = size
+        f.edit.line_height = size * 1.4
+        if !(f.edit.keyboard is .Message) { f.edit.height = std.num.max<f32>(48.0, size * 1.4 + 20.0) }
+    }
+    let (stamp, start) = m.form_start()
+    if stamp != m.form_stamp {
+        m.form = move start
+        m.form_stamp = move stamp
+    }
+}
+
+/// Dialog values that menus and switches change.
+priv fn Native.form_start(m: Native) -> (str, Vec<qw.Pair>) {
+    match m.app.dialog {
+        .EditQuote { quote: q, .. } => ("quote:${q.id}", [qw.Pair { k: "collection", v: q.collection.clone() }, qw.Pair { k: "favorite", v: "${q.favorite}" }]),
+        .Import { name, plan } => {
+            let named = plan.rows.find_index({ r => !r.collection.is_empty() }).is_some()
+            ("import:$name", [qw.Pair { k: "dest", v: if named { "*" } else { m.app.settings.collection.clone() } }])
+        },
+        .AddRepo { .. } => ("repo", [qw.Pair { k: "alt", v: "false" }]),
+        _ => ("", []),
+    }
+}
+
+pub fn Native.value(m: Native, key: str) -> str {
+    for p in m.form { if p.k == key { return p.v.clone() } }
+    ""
+}
+
+/// What the text field `name` holds.
+pub fn Native.text(m: Native, name: str) -> str {
+    for f in m.fields { if f.name == name { return f.edit.value.clone() } }
+    ""
+}
+
+pub fn Native.refill(mut m: Native, name: str, value: str) {
+    for f in mut m.fields {
+        if f.name == name && f.edit.value != value {
+            let end = value.len()
+            f.edit.set(value.clone(), end, end)
+        }
+    }
+}
+
+/// The user edited field `i`.
+pub fn Native.edited(mut m: Native, i: u64) {
+    let f = m.fields[i]
+    if !f.live.is_empty() { m.queue.push(event(f.live, "", f.edit.value)) }
+}
+
+/// The keyboard's action key was pressed in field `i`.
+pub fn Native.entered(mut m: Native, i: u64) {
+    let go = m.fields[i].go.clone()
+    if go.is_empty() { return }
+    let e = event(go, match m.app.dialog { .NameCollection { id, .. } | .CutQuotes { id, .. } => id.clone(), _ => "" })
+    for f in m.fields { e.fields.push(qw.Pair { k: f.name.clone(), v: f.edit.value.clone() }) }
+    m.queue.push(move e)
+}

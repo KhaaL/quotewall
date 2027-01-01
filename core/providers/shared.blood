@@ -1,0 +1,29 @@
+/// Pieces every provider reader uses.
+namespace qw
+
+/// `.Refused` is an error the service reports inside a normal answer, such as a busy search.
+@derive(Copy, Eq, Show)
+pub enum FindError { Malformed, Refused }
+
+fn with_query(base: str, pairs: [(str, str)]) -> str {
+    let u: str = base.clone()
+    let first = true
+    for p in pairs {
+        u.push(if first { "?" } else { "&" })
+        first = false
+        u.push(p.0)
+        u.push("=")
+        std.url.encode_component(mut u, p.1)
+    }
+    u
+}
+
+fn str_at(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+fn num_at(n: std.json.DocNode, key: str) -> u32 {
+    if n.get(key) is .Some(v) { return std.num.min(v.as_u64() ?? 0, 1_000_000).to_u32() }
+    0
+}

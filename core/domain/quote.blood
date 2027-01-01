@@ -1,0 +1,203 @@
+/// Personal quotes, collections and the rules for selecting from them.
+namespace qw
+
+/// Far above any quote that fits on a wallpaper. Protects storage from pasted books.
+pub const MAX_QUOTE_BYTES: u64 = 20_000
+
+@derive(std.Json, Eq)
+pub struct Quote {
+    pub id: str = ""
+    pub text: str = ""
+    pub author: str = ""
+    pub source: str = ""
+    /// The page the quote was found on.
+    @std.Json(omit_empty) pub url: str = ""
+    /// Collection id. Empty means Uncategorized.
+    pub collection: str = ""
+    pub language: str = ""
+    pub tags: Vec<str> = []
+    pub favorite: bool = false
+    pub created: u64 = 0
+    pub modified: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct Collection {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Book {
+    pub quotes: Vec<Quote> = []
+    pub collections: Vec<Collection> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuoteError { Empty, TooLong, NotFound, NameTaken }
+
+pub fn QuoteError.message(e: QuoteError) -> str {
+    match e {
+        .Empty => "Write some text first.",
+        .TooLong => "This text is longer than 20,000 bytes. Split it into several quotes.",
+        .NotFound => "That item no longer exists.",
+        .NameTaken => "A collection with that name already exists.",
+    }
+}
+
+/// Normalizes line endings and trims outer blank space. Inner line breaks stay.
+pub fn clean_text(s: str) -> str {
+    std.text.replace(std.text.replace(s, "\r\n", "\n"), "\r", "\n").trim()
+}
+
+pub fn check_text(s: str) fails { QuoteError } {
+    if clean_text(s).is_empty() { fail .Empty }
+    if s.len() > MAX_QUOTE_BYTES { fail .TooLong }
+}
+
+/// `a, b ,, a` becomes `[a, b]`.
+pub fn parse_tags(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.replace(";", ",").split(",") {
+        let t = part.trim()
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+/// Identity for duplicate detection: case, punctuation and spacing are ignored.
+/// The displayed text is never changed.
+pub fn quote_key(text: str, author: str) -> str {
+    let who = fold(author)
+    let known: str = if who == "unknown" || who == "anonymous" { "" } else { who }
+    "${fold(text)}|$known"
+}
+
+priv fn fold(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in std.text.lower(s).chars() {
+        let ascii_word = c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+        // General punctuation (curly quotes, dashes) sits in U+2000..U+206F.
+        if ascii_word || c >= 0xc0 && !(c >= 0x2000 && c <= 0x206f) {
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        } else if c != '\'' && c != 0x2019 {
+            gap = true
+        }
+    }
+    out
+}
+
+pub fn Book.find(b: Book, id: str) -> Option<u64> { b.quotes.find_index({ q => q.id == id }) }
+
+pub fn Book.has_collection(b: Book, id: str) -> bool { b.collections.find_index({ c => c.id == id }).is_some() }
+
+pub fn Book.collection_name(b: Book, id: str) -> str {
+    for c in b.collections { if c.id == id { return c.name.clone() } }
+    "Uncategorized"
+}
+
+/// Inserts `q`, or replaces the quote with its id. An unknown collection becomes Uncategorized.
+pub fn Book.save(mut b: Book, q: Quote, now: u64) fails { QuoteError } {
+    check_text(q.text)?
+    let next = q.clone()
+    next.text = clean_text(q.text)
+    next.author = q.author.trim()
+    next.source = q.source.trim()
+    next.url = safe_url(q.url)
+    next.modified = now
+    if !b.has_collection(next.collection) { next.collection = "" }
+    if b.find(q.id) is .Some(i) {
+        next.created = b.quotes[i].created
+        b.quotes[i] = move next
+    } else {
+        next.created = now
+        b.quotes.push(move next)
+    }
+}
+
+pub fn Book.delete(mut b: Book, id: str) -> bool {
+    let n = b.quotes.len()
+    b.quotes.retain { q => q.id != id }
+    n != b.quotes.len()
+}
+
+pub fn Book.toggle_favorite(mut b: Book, id: str) -> bool {
+    let .Some(i) = b.find(id) else { return false }
+    b.quotes[i].favorite = !b.quotes[i].favorite
+    true
+}
+
+pub fn Book.name_free(b: Book, name: str, except: str) -> bool {
+    let n = std.text.lower(name.trim())
+    if n == "uncategorized" { return false }
+    for c in b.collections { if c.id != except && std.text.lower(c.name) == n { return false } }
+    true
+}
+
+/// Creates collection `id`, or renames it when it exists.
+pub fn Book.name_collection(mut b: Book, id: str, name: str) fails { QuoteError } {
+    if name.trim().is_empty() { fail .Empty }
+    if !b.name_free(name, id) { fail .NameTaken }
+    if b.collections.find_index({ c => c.id == id }) is .Some(i) {
+        b.collections[i].name = name.trim()
+    } else {
+        b.collections.push(Collection { id: id.clone(), name: name.trim() })
+    }
+}
+
+/// Deletes a collection. Its quotes move to Uncategorized unless `with_quotes` is set.
+pub fn Book.delete_collection(mut b: Book, id: str, with_quotes: bool) {
+    if id.is_empty() { return }
+    if with_quotes {
+        b.quotes.retain { q => q.collection != id }
+    } else {
+        for q in mut b.quotes { if q.collection == id { q.collection = "" } }
+    }
+    b.collections.retain { c => c.id != id }
+}
+
+/// Which quotes a list or a random draw may use. Empty lists do not restrict.
+@derive(std.Json, Eq)
+pub struct QuoteFilter {
+    pub favorites: bool = false
+    /// Collection ids. `""` is Uncategorized.
+    pub collections: Vec<str> = []
+    pub tags: Vec<str> = []
+    pub text: str = ""
+}
+
+pub fn QuoteFilter.accepts(f: QuoteFilter, q: Quote) -> bool {
+    if f.favorites && !q.favorite { return false }
+    if !f.collections.is_empty() && !f.collections.contains(q.collection) { return false }
+    if !f.tags.is_empty() {
+        let hit = false
+        for t in f.tags {
+            let want = std.text.lower(t)
+            for have in q.tags { if std.text.lower(have) == want { hit = true } }
+        }
+        if !hit { return false }
+    }
+    let needle = std.text.lower(f.text.trim())
+    if needle.is_empty() { return true }
+    if std.text.lower(q.text).contains(needle) || std.text.lower(q.author).contains(needle) { return true }
+    if std.text.lower(q.source).contains(needle) { return true }
+    for t in q.tags { if std.text.lower(t).contains(needle) { return true } }
+    false
+}
+
+pub fn Book.select(b: Book, f: QuoteFilter) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.quotes.len() { if f.accepts(b.quotes[i]) { out.push(i) } }
+    out
+}
+
+/// Every tag in use, sorted and unique ignoring case.
+pub fn Book.tags(b: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in b.quotes { for t in q.tags { if !out.contains(t) { out.push(t.clone()) } } }
+    out.sort_by { x, y => std.text.cmp(std.text.lower(x), std.text.lower(y)) }
+    out
+}

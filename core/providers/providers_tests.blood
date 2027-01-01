@@ -1,0 +1,40 @@
+namespace qw
+
+const MANIFEST: str = "{\"schemaVersion\":1,\"name\":\"<b>Mine</b>\",\"wallpapers\":[{\"id\":\"a\",\"title\":\"A\",\"url\":\"img/a.jpg\",\"width\":100,\"height\":50,\"license\":\"CC0-1.0\"},{\"id\":\"a\",\"url\":\"dup.jpg\",\"width\":1,\"height\":1},{\"id\":\"b\",\"url\":\"http://plain.example/b.jpg\",\"width\":1,\"height\":1},{\"id\":\"c\",\"url\":\"/c.jpg\",\"width\":0,\"height\":1},{\"id\":\"d\",\"url\":\"d.jpg\",\"width\":\"x\"},{\"id\":\"e\",\"url\":\"e.jpg\",\"width\":9,\"height\":9}]}"
+
+test "manifest: relative URLs, and bad entries are skipped" {
+    let r = Repo { id: "r", kind: .Wallpapers, url: "https://example.org/walls/list.json" }
+    assert (try read_wallpapers(mut r, MANIFEST, 9)).is_ok()
+    assert r.name == "Mine"
+    assert r.wallpapers.len() == 2
+    assert r.wallpapers[0].original == "https://example.org/walls/img/a.jpg"
+    assert r.wallpapers[0].thumb == r.wallpapers[0].original
+    assert r.refreshed == 9
+    assert !r.wallpapers[1].terms().usable()
+}
+
+test "manifest: a failed refresh keeps the previous items" {
+    let r = Repo { id: "r", kind: .Wallpapers, url: "https://example.org/list.json" }
+    let _ = try read_wallpapers(mut r, MANIFEST, 9)
+    let before = r.clone()
+    for bad in ["", "{", "[]", "{\"schemaVersion\":1}", "{\"schemaVersion\":7,\"wallpapers\":[]}", "{\"schemaVersion\":1,\"wallpapers\":[]}", "{\"schemaVersion\":1,\"wallpapers\":[{\"id\":\"a\""] {
+        assert (try read_wallpapers(mut r, bad, 10)).is_err()
+        assert r == before
+    }
+}
+
+test "manifest: remote quotes" {
+    let r = Repo { id: "r", kind: .Quotes, url: "https://example.org/q.json" }
+    assert (try read_remote_quotes(mut r, "{\"schemaVersion\":1,\"quotes\":[{\"id\":\"1\",\"text\":\" A \"},{\"id\":\"2\",\"text\":\"\"},{\"text\":\"no id\"}]}", 9)).is_ok()
+    // `id` is optional. Entries without text are skipped.
+    assert r.quotes.len() == 2
+    assert r.quotes[0].text == "A" && r.quotes[1].id == "repo-r:item-2"
+    assert r.name == "Untitled source"
+}
+
+test "provider markup becomes plain text" {
+    assert plain("<p>A <b>b</b><script>x()</script></p>", 100) == "A b x()"
+    assert plain("  a \n\t b ", 100) == "a b"
+    assert plain("1 &lt; 2", 100) == "1 < 2"
+    assert plain("ååå", 3) == "å…"
+}

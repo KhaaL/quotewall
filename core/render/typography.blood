@@ -1,0 +1,127 @@
+/// Line breaking and placement of the text block.
+namespace qw
+
+pub struct Line {
+    pub text: str
+    pub x: f64
+    pub baseline: f64
+    pub author: bool
+}
+
+/// The text block in output pixels.
+pub struct Layout {
+    pub lines: Vec<Line> = []
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    /// The block is larger than the space between the margins.
+    pub overflow: bool = false
+}
+
+pub fn TextStyle.font(t: TextStyle, unit: f64) -> Font {
+    let size = t.size * unit
+    let f = font_family(t.family)
+    Font { family: f.name.clone(), weight: std.num.clamp(t.weight, f.lightest, f.heaviest), italic: t.italic && f.italic, size, spacing: size * t.spacing / 1000.0 }
+}
+
+/// Greedy wrapping. User line breaks stay; a word wider than `max` breaks between characters.
+pub fn wrap(text: str, font: Font, max: f64) -> Vec<str> needs { Glyphs } {
+    let out: Vec<str> = []
+    for para in clean_text(text).split("\n") {
+        let cur: str = ""
+        for raw in para.split(" ") {
+            if raw.is_empty() { continue }
+            let next: str = if cur.is_empty() { raw.clone() } else { "$cur $raw" }
+            if Glyphs.width(font, next) <= max {
+                cur = move next
+                continue
+            }
+            if !cur.is_empty() { out.push(move cur) }
+            cur = ""
+            if Glyphs.width(font, raw) <= max {
+                cur = raw.clone()
+                continue
+            }
+            for c in raw.chars() {
+                let grown = cur.clone()
+                std.text.push_scalar(mut grown, c)
+                if !cur.is_empty() && Glyphs.width(font, grown) > max {
+                    out.push(move cur)
+                    cur = std.text.from_scalar(c)
+                } else {
+                    cur = move grown
+                }
+            }
+        }
+        out.push(move cur)
+    }
+    out
+}
+
+/// Lays the quote and author out on a `w` by `h` raster.
+pub fn lay_out(c: Composition, w: u32, h: u32) -> Layout needs { Glyphs } {
+    let s = c.style
+    let l = Layout {}
+    if c.quote.trim().is_empty() { return l }
+    let unit = std.num.min(w, h).to_f64() / 1000.0
+    let area = text_area(s, w, h)
+    let pad: f64 = if s.box_opacity > 0.0 { s.box_padding * unit } else { 0.0 }
+    let max = std.f64.max((area.w - pad * 2.0) * s.max_width, 1.0)
+    let font = s.text.font(unit)
+    let afont = s.author.font(unit)
+    let rows = wrap(c.quote, font, max)
+    let widths: Vec<f64> = []
+    let inner: f64 = 0.0
+    for r in rows { widths.push(Glyphs.width(font, r)) }
+    let credit: Vec<str> = []
+    if s.show_author && !c.author.trim().is_empty() { credit = wrap(c.author, afont, max) }
+    for r in credit { widths.push(Glyphs.width(afont, r)) }
+    for x in widths { inner = std.f64.max(inner, x) }
+    let step = font.size * s.line_height
+    let astep = afont.size * 1.35
+    let gap: f64 = if credit.is_empty() { 0.0 } else { font.size * 0.55 }
+    l.w = inner + pad * 2.0
+    l.h = step * rows.len().to_f64() + gap + astep * credit.len().to_f64() + pad * 2.0
+    l.overflow = l.w > area.w + 0.5 || l.h > area.h + 0.5
+    l.x = area.x + (area.w - l.w) * s.x
+    l.y = area.y + (area.h - l.h) * s.y
+    let slack: f64 = match s.align { "left" => 0.0, "right" => 1.0, _ => 0.5 }
+    let y = l.y + pad
+    for i in 0..rows.len() {
+        let x = l.x + pad + (inner - widths[i]) * slack
+        l.lines.push(Line { text: rows[i].clone(), x, baseline: y + (step - font.size) / 2.0 + font.size * 0.8, author: false })
+        y += step
+    }
+    y += gap
+    for i in 0..credit.len() {
+        let x = l.x + pad + (inner - widths[rows.len() + i]) * slack
+        l.lines.push(Line { text: credit[i].clone(), x, baseline: y + (astep - afont.size) / 2.0 + afont.size * 0.8, author: true })
+        y += astep
+    }
+    l
+}
+
+@derive(Copy)
+pub struct Area {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// The space text may use: inside the margins and, when enabled, inside the safe area.
+pub fn text_area(s: Style, w: u32, h: u32) -> Area {
+    let unit = std.num.min(w, h).to_f64() / 1000.0
+    let ow = w.to_f64()
+    let oh = h.to_f64()
+    let left = MARGIN * unit
+    let top = MARGIN * unit
+    let bottom = top
+    if s.safe_area {
+        left = std.f64.max(left, s.safe_side * ow)
+        top = std.f64.max(top, s.safe_top * oh)
+        bottom = std.f64.max(bottom, s.safe_bottom * oh)
+    }
+    Area { x: left, y: top, w: std.f64.max(ow - left * 2.0, 1.0), h: std.f64.max(oh - top - bottom, 1.0) }
+}

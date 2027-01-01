@@ -1,0 +1,95 @@
+namespace qw
+
+priv fn wild(mut t: std.Tape) -> f64 {
+    match t.pick(6) {
+        0 => 0.0 / 0.0,
+        1 => 1.0 / 0.0,
+        2 => -1.0 / 0.0,
+        _ => t.int_span(-2000, 2000).to_f64() / 100.0,
+    }
+}
+
+priv fn wild_style(mut t: std.Tape) -> Style {
+    let s = Style {}
+    s.x = wild(mut t)
+    s.y = wild(mut t)
+    s.max_width = wild(mut t)
+    s.line_height = wild(mut t)
+    s.zoom = wild(mut t)
+    s.pan_x = wild(mut t)
+    s.pan_y = wild(mut t)
+    s.box_padding = wild(mut t)
+    s.text.size = wild(mut t)
+    s.text.weight = t.pick(3000).to_u32()
+    s.safe_top = wild(mut t)
+    s.safe_area = t.bool()
+    s.align = t.ascii(6)
+    s.fit = ["fill", "fit", "crop", "x"][t.pick(4)].clone()
+    s.text.color = t.ascii(7)
+    s.width = t.pick(20000).to_u32()
+    s.height = t.pick(20000).to_u32()
+    s
+}
+
+test "normalizing forces every value into range and is stable" {
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let n = wild_style(mut t).normalized(24)
+        dimensions_ok(n.width, n.height, 24) && n.x >= 0.0 && n.x <= 1.0 && n.y >= 0.0 && n.y <= 1.0
+            && n.zoom >= 1.0 && n.zoom <= 8.0 && n.text.size >= 8.0 && n.text.size <= 400.0
+            && n.align is "left" | "center" | "right" && n.fit is "fill" | "fit" | "crop"
+            && parse_color(n.text.color).is_some() && n.normalized(24) == n
+    }
+}
+
+test "dimension limits" {
+    assert dimensions_ok(3840, 2160, 24)
+    assert dimensions_ok(5120, 2880, 24)
+    assert !dimensions_ok(0, 100, 24)
+    assert !dimensions_ok(63, 100, 24)
+    assert !dimensions_ok(8193, 100, 24)
+    assert !dimensions_ok(8192, 8192, 60)
+}
+
+test "colors" {
+    assert (parse_color("#Ff8000") ?? 0) == 0xff8000
+    for bad in ["", "#fff", "red", "#gggggg", "#1234567", "ff80001"] { assert !parse_color(bad).is_some() }
+}
+
+test "every style control sets its field, and unknown ones are refused" {
+    let keys: [str; 38] = [
+        "text.family", "text.size", "text.weight", "text.italic", "text.color", "text.opacity", "text.spacing", "author.size",
+        "show_author", "align", "line_height", "max_width", "x", "y", "shadow", "shadow_color",
+        "outline", "outline_color", "box_color", "box_opacity", "box_padding", "box_radius", "auto_contrast", "fit", "zoom",
+        "pan_x", "pan_y", "brightness", "contrast", "saturation", "grayscale", "blur", "veil", "vignette", "shade",
+        "safe_area", "backdrop", "credit",
+    ]
+    for k in keys {
+        let c = Composition {}
+        assert set_style(mut c, k, "17")
+        let d = Composition {}
+        assert set_style(mut d, k, "true")
+        assert c != Composition {} || d != Composition {}
+    }
+    let c = Composition {}
+    assert !set_style(mut c, "nope", "1")
+    assert !set_style(mut c, "text.nope", "1")
+    assert c == Composition {}
+}
+
+test "composition survives JSON" {
+    let c = Composition { wallpaper: .Some(test_wallpaper("a", 10, 20)), quote: "å \"x\"\n🌲", credit_on_image: true }
+    assert (std.json.decode<Composition>(std.json.encode(c)) ?? Composition {}) == c
+}
+
+test "fonts: removed families become a similar one, and styles stay inside what a family holds" {
+    for p in [("Roboto", "Inter"), ("Noto Sans", "Inter"), ("Noto Serif", "Lora"), ("Source Serif 4", "Lora"), ("Unknown", "Lora"), ("Caveat", "Caveat")] {
+        assert TextStyle { family: p.0.clone() }.normalized().family == p.1
+    }
+    for f in FONTS {
+        assert font_family(f.name).name == f.name && f.lightest <= 400 && f.heaviest >= 400
+        for w in [100u32, 400, 900] {
+            let made = TextStyle { family: f.name.clone(), weight: w, italic: true }.font(1.0)
+            assert made.weight >= f.lightest && made.weight <= f.heaviest && made.italic == f.italic
+        }
+    }
+}

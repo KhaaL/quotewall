@@ -1,0 +1,217 @@
+namespace qw
+
+priv fn flat(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..w.to_u64() * h.to_u64() {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255)
+    }
+    image.Image { w, h, pixels: px }
+}
+
+priv fn source(img: image.Image) -> Option<Source> { .Some(Source { img: img.clone(), full_w: img.w, full_h: img.h }) }
+
+priv fn plain_style() -> Style { Style { width: 200, height: 400, auto_contrast: false, shadow: 0.0 } }
+
+priv fn at(i: image.Image, x: u32, y: u32) -> (u8, u8, u8) {
+    let p = (y.to_u64() * i.w.to_u64() + x.to_u64()) * 4
+    (i.pixels[p], i.pixels[p + 1], i.pixels[p + 2])
+}
+
+priv fn paint(c: Composition, src: Option<Source>) -> (image.Image, Report) {
+    provide { Glyphs.Mono } { render(c, src, c.style.width, c.style.height) ?? (flat(1, 1, 0, 0, 0), Report {}) }
+}
+
+test "the output has the exact requested size and is opaque" {
+    for s in [(64u32, 64u32), (200u32, 401u32), (333u32, 77u32)] {
+        let c = Composition { style: Style { width: s.0, height: s.1 }, quote: "Hi" }
+        let (img, _) = paint(c, .None)
+        assert img.w == s.0
+        assert img.h == s.1
+        assert img.pixels.len() == s.0.to_u64() * s.1.to_u64() * 4
+        for i in 0..img.pixels.len() / 4 { assert img.pixels[i * 4 + 3] == 255 }
+    }
+}
+
+test "fill covers everything, fit leaves the backdrop visible" {
+    let c = Composition { style: plain_style(), backdrop: Backdrop { kind: "image", from: "#0000ff", to: "#0000ff" } }
+    let red = source(flat(100, 100, 255, 0, 0))
+    let (full, _) = paint(c, red)
+    assert at(full, 0, 0) == (255, 0, 0)
+    assert at(full, 199, 399) == (255, 0, 0)
+    c.style.fit = "fit"
+    let (part, _) = paint(c, red)
+    assert at(part, 100, 200) == (255, 0, 0)
+    assert at(part, 100, 5) != (255, 0, 0)
+}
+
+test "placements stay on the canvas and inside the source" {
+    verify.property(seed: 17, trials: 500) { mut t =>
+        let s = Style { fit: ["fill", "fit", "crop"][t.pick(3)].clone(), zoom: 1.0 + t.pick(700).to_f64() / 100.0, pan_x: t.pick(101).to_f64() / 100.0, pan_y: t.pick(101).to_f64() / 100.0 }
+        let sw = t.uint_span(1, 6000).to_u32()
+        let sh = t.uint_span(1, 6000).to_u32()
+        let w = t.uint_span(64, 4000).to_u32()
+        let h = t.uint_span(64, 4000).to_u32()
+        let p = place(s, sw, sh, w, h, w)
+        p.dx >= 0 && p.dy >= 0 && p.dx + p.dw.to_i64() <= w.to_i64() + 1 && p.dy + p.dh.to_i64() <= h.to_i64() + 1
+            && p.sx >= 0.0 && p.sy >= 0.0 && p.sx + p.sw <= sw.to_f64() + 1.0 && p.sy + p.sh <= sh.to_f64() + 1.0
+            && (s.fit != "fill" || p.dx == 0 && p.dy == 0 && p.dw == w && p.dh == h)
+    }
+}
+
+test "text that fits stays inside its area at every position" {
+    verify.property(seed: 23, trials: 300) { mut t =>
+        let s = Style {
+            x: t.pick(101).to_f64() / 100.0, y: t.pick(101).to_f64() / 100.0,
+            safe_area: t.bool(), align: ["left", "center", "right"][t.pick(3)].clone(), box_opacity: if t.bool() { 0.5 } else { 0.0 },
+            width: t.uint_span(100, 3000).to_u32(), height: t.uint_span(100, 3000).to_u32(),
+        }
+        s.text.size = t.uint_span(8, 80).to_f64()
+        let words: str = ""
+        for _ in 0..t.uint_span(1, 14) { words.push("word ") }
+        let c = Composition { style: s.clone(), quote: words, author: "A" }
+        let l = provide { Glyphs.Mono } { lay_out(c, s.width, s.height) }
+        let a = text_area(s, s.width, s.height)
+        l.overflow || l.x >= a.x - 0.5 && l.y >= a.y - 0.5 && l.x + l.w <= a.x + a.w + 0.5 && l.y + l.h <= a.y + a.h + 0.5
+    }
+}
+
+test "wrapping keeps every character except spaces, and lines fit" {
+    let font = Font { family: "Lora", weight: 400, italic: false, size: 10.0, spacing: 0.0 }
+    verify.property(seed: 29, trials: 300) { mut t =>
+        let text = t.utf8(60)
+        let max = t.uint_span(20, 200).to_f64()
+        let lines = provide { Glyphs.Mono } { wrap(text, font, max) }
+        let joined = std.text.join(lines, "")
+        let a: str = ""
+        let b: str = ""
+        for c in clean_text(text).chars() { if c != ' ' && c != '\n' { std.text.push_scalar(mut a, c) } }
+        for c in joined.chars() { if c != ' ' && c != '\n' { std.text.push_scalar(mut b, c) } }
+        for l in lines { if provide { Glyphs.Mono } { Glyphs.width(font, l) } > max + 0.001 { return false } }
+        a == b
+    }
+}
+
+test "preview and export place text at the same fractions" {
+    let c = Composition { style: Style { width: 2160, height: 3840, x: 0.3, y: 0.8 }, quote: "Some words to wrap over a few lines of text" }
+    provide { Glyphs.Mono } {
+        let (_, big) = render(c, .None, 2160, 3840) ?? (flat(1, 1, 0, 0, 0), Report {})
+        let (_, small) = render(c, .None, 540, 960) ?? (flat(1, 1, 0, 0, 0), Report {})
+        assert (big.bx - small.bx).abs() < 0.003
+        assert (big.by - small.by).abs() < 0.003
+        assert (big.bw - small.bw).abs() < 0.003
+        assert (big.bh - small.bh).abs() < 0.003
+        assert big.bw > 0.1
+    }
+}
+
+test "readability picks light text on dark and dark text on light" {
+    let c = Composition { style: Style { width: 200, height: 200 }, backdrop: Backdrop { kind: "image" }, quote: "Hi" }
+    let (dark, r) = paint(c, source(flat(50, 50, 10, 10, 10)))
+    let (light, _) = paint(c, source(flat(50, 50, 240, 240, 240)))
+    // Mono glyphs fill the whole block, so its center shows the text color.
+    let x = ((r.bx + r.bw / 2.0) * 200.0).to_u32()
+    let y = ((r.by + r.bh / 2.0) * 200.0).to_u32()
+    assert at(dark, x, y).0 > 200
+    assert at(light, x, y).0 < 60
+}
+
+test "adjustments: grayscale, darken, and none leaves pixels alone" {
+    let c = Composition { style: plain_style(), backdrop: Backdrop { kind: "image" } }
+    let src = source(flat(50, 100, 200, 100, 50))
+    let (same, _) = paint(c, src)
+    assert at(same, 50, 50) == (200, 100, 50)
+    c.style.grayscale = true
+    let (gray, _) = paint(c, src)
+    let g = at(gray, 50, 50)
+    assert g.0 == g.1 && g.1 == g.2
+    c.style.grayscale = false
+    c.style.darken = 1.0
+    let (black, _) = paint(c, src)
+    assert at(black, 50, 50).0 < 60
+}
+
+test "a smaller copy of the original keeps framing and the enlargement figure" {
+    let c = Composition { style: plain_style(), backdrop: Backdrop { kind: "image" }, wallpaper: .Some(Wallpaper { id: "a", width: 1000, height: 2000, license: "CC0" }) }
+    let (_, small) = paint(c, source(flat(100, 200, 1, 2, 3)))
+    let (_, full) = paint(c, source(flat(1000, 2000, 1, 2, 3)))
+    assert small.scale == full.scale
+    assert (full.scale - 0.2).abs() < 0.001
+}
+
+test "encoders write the real size, and probe reads it back" {
+    let img = flat(70, 41, 12, 200, 90)
+    for f in [("png", "image/png"), ("jpeg", "image/jpeg"), ("webp", "image/webp")] {
+        let out = encode(img, f.0, 90) ?? []
+        let p = probe(out)
+        assert p.ok
+        assert p.mime == f.1
+        assert p.w == 70
+        assert p.h == 41
+        assert (try open_source(out, 0)).is_ok()
+    }
+}
+
+test "damaged images are refused before drawing" {
+    let good = encode(flat(40, 30, 1, 2, 3), "png", 90) ?? []
+    verify.property(seed: 31, trials: 150) { mut t =>
+        let b = good.clone()
+        for _ in 0..t.uint_span(1, 4) { b[t.pick(b.len())] = t.pick(256).to_u8() }
+        if t.bool() { b.truncate(t.pick(b.len())) }
+        let r = try open_source(b, 0)
+        match r { .Ok(s) => s.img.pixels.len() == s.img.w.to_u64() * s.img.h.to_u64() * 4, .Err(_) => true }
+    }
+    assert !probe(b"<svg onload='x'/>").ok
+    assert !probe([]).ok
+}
+
+test "JPEG orientation is applied" {
+    let img = image.Image { w: 16, h: 8, pixels: flat(16, 8, 255, 255, 255).pixels }
+    for y in 0..8u64 { for x in 0..8u64 { for k in 0..3u64 { img.pixels[(y * 16 + x) * 4 + k] = 0 } } }
+    let raw = encode(img, "jpeg", 95) ?? []
+    let exif: Vec<u8> = [0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]
+    let turned: Vec<u8> = [0xff, 0xd8]
+    turned.push_bytes(exif)
+    turned.push_bytes(raw.view_of()[2..])
+    assert exif_orientation(turned) == 6
+    let p = probe(turned)
+    assert p.w == 8
+    assert p.h == 16
+    match (try open_source(turned, 0)) {
+        .Ok(s) => {
+            assert s.img.w == 8
+            // Turned clockwise, the black left half is on top.
+            assert at(s.img, 4, 2).0 < 80
+            assert at(s.img, 4, 13).0 > 180
+        },
+        .Err(_) => { assert false },
+    }
+}
+
+test "file names are safe" {
+    assert safe_filename("My wall: 1/2") == "My-wall-1-2"
+    assert safe_filename("../../etc/passwd") == "etc-passwd"
+    assert safe_filename("...") == "quotewall"
+    assert safe_filename("") == "quotewall"
+    verify.property(seed: 37, trials: 200) { mut t =>
+        let n = safe_filename(t.utf8(120))
+        n.len() > 0 && n.len() <= 80 && !n.starts_with(".") && !n.contains("/") && !n.contains("\\")
+    }
+}
+
+test "a studio tile covers its box or keeps the whole image" {
+    let px: Vec<u8> = []
+    for y in 0..40u64 { for x in 0..80u64 { for b in [(x * 3).to_u8(), (y * 6).to_u8(), 0, 255] { px.push(b) } } }
+    let png = image.png_encode(image.Image { w: 80, h: 40, pixels: move px })?
+    let s = Studio {}
+    assert s.tile(png, 20, 30, true) == (20, 30)
+    assert s.out.len() == 20 * 30 * 4
+    // The middle of the source, 40 of 80 pixels across, is the middle of the tile.
+    let mid = s.out[(15 * 20 + 10) * 4].to_u32()
+    assert mid > 105 && mid < 135
+    assert s.tile(png, 20, 30, false) == (20, 10)
+    assert s.tile([1, 2, 3], 20, 30, true) == (0, 0)
+    assert s.out.is_empty()
+}

@@ -1,0 +1,14 @@
+Categories:
+  - Theming
+License: GPL-3.0-or-later
+Name: QuoteWall
+Summary: Make wallpapers from your pictures and quotes
+Description: |-
+  Put a quote on a picture or a gradient and set it as the wallpaper of the home or lock screen.
+
+  * Pictures come from the phone, from folders or from web addresses.
+  * Quotes are typed, imported, or found on Wikiquote and Mastodon.
+  * Font, color, shadow, position and size are adjustable.
+  * Finished wallpapers can be saved, changed again and exported as JPEG, PNG or WebP.
+
+  There are no accounts, ads or statistics. Backups are files that you keep.

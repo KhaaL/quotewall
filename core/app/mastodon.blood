@@ -1,0 +1,203 @@
+/// Fetching a Mastodon source: the account, then its posts page by page.
+namespace qw
+
+/// One running fetch. The source keeps its earlier quotes until the last page is in.
+pub struct Gather {
+    pub repo: str
+    /// The server's id of the account. Empty until the first answer.
+    pub account: str = ""
+    pub title: str = ""
+    /// The account on the server that answers.
+    pub at: Handle
+    /// The domain was asked which server runs the account. `problem` is why the first lookup failed.
+    pub alt: bool = false
+    pub cut: str = ""
+    pub asked_domain: bool = false
+    pub waiting: bool = false
+    pub problem: str = ""
+    pub posts: u64 = 0
+    pub pages: u64 = 0
+    pub quotes: Vec<Quote> = []
+}
+
+pub fn App.gathering(a: App, repo: str) -> bool { a.gathers.find_index({ g => g.repo == repo }).is_some() }
+
+priv fn App.gather_ask(mut a: App, repo: str, move url: str) {
+    a.cmds.push(.Http { id: "posts:$repo", url, delay_ms: 0, timeout_ms: 20000, max_bytes: JSON_LIMIT })
+}
+
+pub fn App.gather_start(mut a: App, repo: str) {
+    let .Some(i) = a.repo(repo) else { return }
+    let .Some(h) = a.data.repos[i].handle() else { return }
+    if a.gathering(repo) { return }
+    a.say("Reading the posts of ${h.text()}")
+    a.gathers.push(Gather { repo: repo.clone(), at: h.clone(), alt: a.data.repos[i].alt_text, cut: a.data.repos[i].cut.clone() })
+    a.gather_ask(repo, mastodon_lookup_url(h))
+}
+
+/// Ends the fetch of `repo` with an error, or with the quotes read so far when it is empty.
+priv fn App.gather_end(mut a: App, repo: str, error: str) needs { Clock } {
+    let .Some(g) = a.gathers.find_index({ g => g.repo == repo }) else { return }
+    let quotes = a.gathers[g].quotes.clone()
+    let title = a.gathers[g].title.clone()
+    let posts = a.gathers[g].posts
+    a.gathers.retain { x => x.repo != repo }
+    let .Some(i) = a.repo(repo) else { return }
+    let alt = a.data.repos[i].alt_text
+    if a.data.repos[i].name.is_empty() && !title.is_empty() { a.data.repos[i].name = title }
+    a.data.repos[i].error = error.clone()
+    if error.is_empty() {
+        if quotes.is_empty() {
+            a.data.repos[i].error = if posts == 0 { if alt { "This account shows no public posts with pictures." } else { "This account shows no public posts of its own." } } else if alt { "$posts posts read, and no picture has a description that works as a quote." } else { "$posts posts read, and none works as a quote. Replies, content warnings, sensitive posts and links alone are skipped. If the quotes are inside pictures, turn on image alt text in Settings." }
+        } else {
+            a.say("${a.data.repos[i].name}: ${quotes.len()} quotes")
+            a.data.repos[i].quotes = quotes
+            a.data.repos[i].refreshed = Clock.now_ms()
+        }
+    }
+    // The source list can be out of sight.
+    if !a.data.repos[i].error.is_empty() { a.say(a.data.repos[i].error.clone()) }
+    a.save("repos")
+}
+
+/// The lookup failed. The handle's domain may name another server, so it is asked once.
+priv fn App.gather_elsewhere(mut a: App, repo: str, g: u64, problem: str) needs { Clock } {
+    if a.gathers[g].asked_domain {
+        let first = a.gathers[g].problem.clone()
+        a.gather_end(repo, if first.is_empty() { problem.clone() } else { first })
+        return
+    }
+    a.gathers[g].asked_domain = true
+    a.gathers[g].waiting = true
+    a.gathers[g].problem = problem.clone()
+    let at = a.gathers[g].at.clone()
+    a.gather_ask(repo, webfinger_url(at))
+}
+
+pub fn App.gather_answer(mut a: App, repo: str, body: str) needs { Clock } {
+    let .Some(g) = a.gathers.find_index({ g => g.repo == repo }) else { return }
+    let found: Option<Handle> = .None
+    if a.repo(repo) is .Some(i) { found = a.data.repos[i].handle() }
+    let .Some(h) = found else {
+        a.gathers.retain { x => x.repo != repo }
+        return
+    }
+    let at = a.gathers[g].at.clone()
+    if a.gathers[g].waiting {
+        a.gathers[g].waiting = false
+        if read_webfinger(body) is .Some(home) { if home != at {
+            a.gathers[g].at = home.clone()
+            a.gather_ask(repo, mastodon_lookup_url(home))
+            return
+        } }
+        let first = a.gathers[g].problem.clone()
+        a.gather_end(repo, first)
+        return
+    }
+    let unread = "${at.server} sent an answer this app could not read. It may not run Mastodon."
+    if a.gathers[g].account.is_empty() {
+        let who = read_mastodon_account(body) catch { _ => {
+            a.gather_elsewhere(repo, g, unread)
+            return
+        } }
+        a.gathers[g].account = who.id.clone()
+        a.gathers[g].title = who.title.clone()
+        a.gather_ask(repo, mastodon_posts_url(at, who.id, "", a.gathers[g].alt))
+        return
+    }
+    let page = read_mastodon_posts(body, h, Clock.now_ms(), a.gathers[g].alt, a.gathers[g].cut) catch { _ => {
+        a.gather_end(repo, unread)
+        return
+    } }
+    a.gathers[g].pages += 1
+    a.gathers[g].posts += page.posts
+    for q in page.quotes {
+        let mine = q.clone()
+        mine.id = "repo-$repo:${q.id}"
+        if a.gathers[g].quotes.find_index({ x => x.id == mine.id }).is_none() { a.gathers[g].quotes.push(move mine) }
+    }
+    // Filters can shorten a page, so only an empty one is the end.
+    if page.last.is_empty() || a.gathers[g].pages >= MASTODON_PAGES {
+        a.gather_end(repo, "")
+        return
+    }
+    let account = a.gathers[g].account.clone()
+    a.gather_ask(repo, mastodon_posts_url(at, account, page.last, a.gathers[g].alt))
+}
+
+pub fn App.gather_failed(mut a: App, repo: str, reason: str, status: u32) needs { Clock } {
+    let .Some(g) = a.gathers.find_index({ g => g.repo == repo }) else { return }
+    let first = a.gathers[g].account.is_empty()
+    let server = a.gathers[g].at.server.clone()
+    if a.gathers[g].waiting {
+        let earlier = a.gathers[g].problem.clone()
+        a.gather_end(repo, earlier)
+        return
+    }
+    let error: str = if !a.host.online {
+        "You are offline. The posts you already have still work."
+    } else if status == 404 && first {
+        "$server does not know this account. Check the name and the server."
+    } else if status == 401 || status == 403 {
+        "$server shows posts only to people who are logged in (error $status)."
+    } else {
+        "$server: ${http_message(reason, status)}"
+    }
+    if first && a.host.online { a.gather_elsewhere(repo, g, error) } else { a.gather_end(repo, error) }
+}
+
+/// Draws one quote from source `repo` and opens it in Create. Later draws there use the same source.
+pub fn App.draw_from(mut a: App, repo: str) {
+    let .Some(i) = a.repo(repo) else { return }
+    if a.data.repos[i].quotes.is_empty() {
+        if a.gathering(repo) {
+            a.say("The posts are still loading.")
+        } else {
+            a.say("No quotes yet. Loading them now.")
+            a.refresh_repo(repo)
+        }
+        return
+    }
+    let pool = a.data.repos[i].quotes.clone()
+    let cur = a.editor.comp.quote_id.clone()
+    let last = pool.find_index({ q => q.id == cur })
+    let .Some(n) = a.rng.pick(pool.len(), last) else { return }
+    a.dialog = .None
+    a.use_quote(pool[n])
+    a.settings.random_quote = "repo:$repo"
+    a.save("settings")
+    a.screen = "create"
+}
+
+/// Switches between posts and image descriptions, and reads the account again.
+pub fn App.switch_alt(mut a: App, repo: str) {
+    let .Some(i) = a.repo(repo) else { return }
+    if a.data.repos[i].handle().is_none() { return }
+    if a.gathering(repo) {
+        a.say("The posts are still loading. Try again when they are here.")
+        return
+    }
+    a.data.repos[i].alt_text = !a.data.repos[i].alt_text
+    // The old quotes come from the other place.
+    a.data.repos[i].quotes = []
+    a.save("repos")
+    a.gather_start(repo)
+}
+
+/// Sets the phrases that end a quote, and reads the account again. Cut text is not stored.
+pub fn App.set_cut(mut a: App, repo: str, cut: str) {
+    let .Some(i) = a.repo(repo) else { return }
+    if a.data.repos[i].handle().is_none() { return }
+    let count: u64 = 0
+    for _ in cut.chars() { count += 1 }
+    let error: str = if count > 300 { "Use at most 300 characters." } else if a.gathering(repo) { "The posts are still loading. Try again when they are here." } else { "" }
+    if !error.is_empty() {
+        a.dialog = .CutQuotes { id: repo.clone(), text: cut.clone(), error }
+        return
+    }
+    a.dialog = .None
+    if a.data.repos[i].cut == cut.trim() { return }
+    a.data.repos[i].cut = cut.trim()
+    a.save("repos")
+    a.gather_start(repo)
+}

@@ -1,0 +1,111 @@
+namespace qw
+
+priv fn quote(id: str, text: str) -> Quote { Quote { id: id.clone(), text: text.clone() } }
+
+test "saving inserts, then replaces and keeps the creation date" {
+    let b = Book {}
+    assert (try b.save(quote("1", "  Hi\r\nthere  "), 10)).is_ok()
+    assert b.quotes[0].text == "Hi\nthere"
+    assert (try b.save(quote("1", "Bye"), 20)).is_ok()
+    assert b.quotes.len() == 1
+    assert b.quotes[0].text == "Bye"
+    assert b.quotes[0].created == 10
+    assert b.quotes[0].modified == 20
+}
+
+test "empty and oversized quotes are refused and change nothing" {
+    let b = Book {}
+    assert (try b.save(quote("1", " \r\n\t "), 1)).is_err()
+    let long: str = ""
+    for _ in 0..2001 { long.push("0123456789") }
+    assert (try b.save(quote("1", long), 1)).is_err()
+    assert b.quotes.is_empty()
+}
+
+test "text is stored as typed, markup included" {
+    let b = Book {}
+    let raw: str = "<b>1 < 2</b> & \"quotes\" 🌲"
+    assert (try b.save(quote("1", raw), 1)).is_ok()
+    assert b.quotes[0].text == raw
+}
+
+test "collections: unique names, delete keeps or drops quotes" {
+    let b = Book {}
+    assert (try b.name_collection("c1", " Calm ")).is_ok()
+    assert (try b.name_collection("c2", "calm")).is_err()
+    assert (try b.name_collection("c2", "Uncategorized")).is_err()
+    assert (try b.name_collection("c2", " ")).is_err()
+    assert (try b.name_collection("c1", "CALM")).is_ok()
+    assert b.collections.len() == 1
+    let q = quote("1", "a")
+    q.collection = "c1"
+    let r = quote("2", "b")
+    r.collection = "gone"
+    assert (try b.save(q, 1)).is_ok()
+    assert (try b.save(r, 1)).is_ok()
+    assert b.quotes[1].collection == ""
+    let other = b.clone()
+    b.delete_collection("c1", false)
+    assert b.quotes.len() == 2
+    assert b.quotes[0].collection == ""
+    other.delete_collection("c1", true)
+    assert other.quotes.len() == 1
+    other.delete_collection("", true)
+    assert other.quotes.len() == 1
+}
+
+test "tags split on commas and semicolons" {
+    assert parse_tags(" a, b ;; a ,c") == ["a", "b", "c"]
+    assert parse_tags(" , ").is_empty()
+}
+
+test "duplicate key ignores case, punctuation and unknown authors" {
+    assert quote_key("Hello,  World!", "") == quote_key("hello world", "Unknown")
+    assert quote_key("Don’t", "A") == quote_key("dont", "a")
+    assert quote_key("a", "x") != quote_key("a", "y")
+    assert quote_key("Привет", "") != quote_key("Пока", "")
+}
+
+test "filters combine" {
+    let b = Book {}
+    b.collections.push(Collection { id: "c", name: "C" })
+    let _ = try b.save(Quote { id: "1", text: "Sea", tags: ["Blue"], collection: "c", favorite: true }, 1)
+    let _ = try b.save(Quote { id: "2", text: "Sky", author: "Ann" }, 1)
+    assert b.select(QuoteFilter {}) == [0, 1]
+    assert b.select(QuoteFilter { favorites: true }) == [0]
+    assert b.select(QuoteFilter { collections: ["c"] }) == [0]
+    assert b.select(QuoteFilter { collections: [""] }) == [1]
+    assert b.select(QuoteFilter { tags: ["blue"] }) == [0]
+    assert b.select(QuoteFilter { text: "ann" }) == [1]
+    assert b.select(QuoteFilter { favorites: true, text: "ann" }).is_empty()
+}
+
+test "random picks stay in the pool and never repeat at once" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let r = Rng.new(t.draw<u64>())
+        let n = t.pick(9)
+        let last: Option<u64> = .None
+        for _ in 0..12 {
+            match r.pick(n, last) {
+                .None => { if n != 0 { return false } },
+                .Some(i) => {
+                    if i >= n { return false }
+                    if last is .Some(l) && l == i && n > 1 { return false }
+                    last = .Some(i)
+                },
+            }
+        }
+        true
+    }
+}
+
+test "random picks reach every item" {
+    let r = Rng.new(9)
+    let seen: Vec<u64> = []
+    let last: Option<u64> = .None
+    for _ in 0..200 {
+        last = r.pick(5, last)
+        if last is .Some(i) { if !seen.contains(i) { seen.push(i) } }
+    }
+    assert seen.len() == 5
+}

@@ -1,0 +1,34 @@
+name: Build tools
+description: Installs the Android tools and Blood, and restores downloads.
+runs:
+  using: composite
+  steps:
+    - name: Install Android tools
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends aapt zipalign apksigner zip
+        echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+        echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+        echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" >> "$GITHUB_ENV"
+
+    # The installer compares the compiler with the checksums of its release.
+    - name: Install Blood
+      shell: bash
+      env:
+        BLOOD_VERSION: 0.0.25
+        # The commit of the tag v0.0.25.
+        BLOOD_COMMIT: 427981f4d5a53da52eaa1f70b75170bd23c2de46
+      run: |
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    # Class libraries and fonts. tools/apk.mjs checks each by hash on every run.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          .build/android/*.jar
+          .build/android/*.ttf
+        key: downloads-${{ hashFiles('tools/apk.mjs', 'tools/native.mjs') }}
+        restore-keys: downloads-
