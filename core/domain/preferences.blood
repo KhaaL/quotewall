@@ -17,6 +17,8 @@ pub struct Settings {
     /// Source for random quotes: `mine`, narrowed by `random_filter`, or `repo:ID`.
     pub random_quote: str = "mine"
     pub random_filter: QuoteFilter = QuoteFilter {}
+    /// The full-screen preview has explained its gestures.
+    pub gestures_seen: bool = false
 }
 
 pub fn Settings.normalized(s: Settings) -> Settings {

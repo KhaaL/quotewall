@@ -1,0 +1,149 @@
+/// Gestures of the full-screen preview and Undo.
+namespace qw
+
+/// A portrait image of 4000 by 6000 on 1080 by 2400, so it is 1600 wide and has room to move sideways only.
+priv fn composed() -> FakeHost {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    let _ = h.act("quote_use", h.app.data.book.quotes[0].id.clone())
+    h.app.editor.past.clear()
+    h
+}
+
+priv fn pairs(items: Vec<(str, str)>) -> Vec<Pair> { [Pair { k: x.0.clone(), v: x.1.clone() } for x in items] }
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+
+test "a dragged image follows the finger and stops at its edge" {
+    let h = composed()
+    let _ = h.submit("pan", "", pairs([("dx", "0.1"), ("dy", "0.2")]))
+    let s = h.app.editor.comp.style.clone()
+    // The image is 1600 / 1080 wide, so 0.1 of the screen is this share of its room.
+    assert close_to(s.pan_x, 0.5 - 0.1 / (1600.0 / 1080.0 - 1.0)) && s.pan_y == 0.5
+    let _ = h.submit("pan", "", pairs([("dx", "9"), ("dy", "0")]))
+    assert h.app.editor.comp.style.pan_x == 0.0
+    let _ = h.act("style", "backdrop", "solid")
+    let _ = h.submit("pan", "", pairs([("dx", "-0.1"), ("dy", "0")]))
+    assert h.app.editor.comp.style.pan_x == 0.0
+}
+
+/// The place on the image, from 0 to 1, that lies 0.3 from the left of the screen.
+priv fn spot(s: Style) -> f64 {
+    let w = 1600.0 / 1080.0 * s.zoom
+    (0.3 - (1.0 - w) * s.pan_x) / w
+}
+
+test "a pinch keeps the place under the fingers" {
+    let h = composed()
+    let before = spot(h.app.editor.comp.style)
+    let _ = h.submit("pinch", "image", pairs([("ratio", "1.5"), ("x", "0.3"), ("y", "0.6")]))
+    let s = h.app.editor.comp.style.clone()
+    assert close_to(s.zoom, 1.5) && close_to(spot(s), before)
+    assert close_to((0.6 - (1.0 - 1.5) * s.pan_y) / 1.5, 0.6)
+    for r in ["100", "100", "0.001", "0.001", "x", "-3"] { let _ = h.submit("pinch", "image", pairs([("ratio", r.clone())])) }
+    assert h.app.editor.comp.style.zoom == 1.0
+}
+
+test "a pinch on the quote resizes both lines" {
+    let h = composed()
+    let _ = h.submit("pinch", "quote", pairs([("ratio", "1.5")]))
+    let s = h.app.editor.comp.style.clone()
+    assert close_to(s.text.size, 90.0) && close_to(s.author.size, 57.0) && s.zoom == 1.0
+    let _ = h.submit("pinch", "quote", pairs([("ratio", "9")]))
+    assert h.app.editor.comp.style.text.size == 200.0
+}
+
+test "a handle changes the width of the text" {
+    let h = composed()
+    h.app.editor.report = Report { bw: 0.4, bh: 0.2, ax: 0.05, ay: 0.1, aw: 0.8, ah: 0.8 }
+    let _ = h.submit("widen", "", pairs([("dx", "-0.2")]))
+    assert close_to(h.app.editor.comp.style.max_width, 0.6)
+    let _ = h.submit("widen", "", pairs([("dx", "-9")]))
+    assert h.app.editor.comp.style.max_width == 0.2
+}
+
+priv fn timers(h: FakeHost) -> u64 {
+    let n: u64 = 0
+    for x in h.sent { if x is .Timer { id, .. } { if id.starts_with("pinch:") { n += 1 } } }
+    n
+}
+
+test "a running gesture draws few pixels, and the sharp preview follows" {
+    let h = composed()
+    let _ = h.act("preview_open")
+    let _ = h.submit("pan", "", pairs([("dx", "0.05"), ("dy", "0")]))
+    let .Render { h: low, .. } = h.sent[h.sent.len() - 1] else { assert false; return }
+    assert low == PREVIEW_SIDE
+    let _ = h.act("drag_end")
+    let .Render { h: high, .. } = h.sent[h.sent.len() - 1] else { assert false; return }
+    assert high == 1972
+    // A pinch has no end, so a timer finds it. One timer runs at a time.
+    for i in 0..3 {
+        let _ = h.submit("pinch", "quote", pairs([("ratio", "1.01"), ("start", if i == 0 { "true" } else { "false" })]))
+    }
+    assert h.app.editor.moving && timers(h) == 1
+    let _ = h.act("timer", "pinch:1")
+    assert h.app.editor.moving
+    let _ = h.act("timer", "pinch:3")
+    assert !h.app.editor.moving && !h.app.editor.timing
+    let .Render { h: again, .. } = [x.clone() for x in h.sent if x is .Render { .. }][renders(h) - 1] else { assert false; return }
+    assert again == 1972
+}
+
+test "Undo takes back one act at a time" {
+    let h = composed()
+    let first = h.app.editor.comp.clone()
+    for v in ["70", "80", "90"] { let _ = h.act("style", "text.size", v) }
+    let _ = h.act("settled")
+    let _ = h.act("style", "text.size", "100")
+    let _ = h.act("color", "text.color", "#000000")
+    let _ = h.act("color", "text.color", "#d1495b")
+    for _ in 0..3 { let _ = h.submit("pan", "", pairs([("dx", "0.01"), ("dy", "0")])) }
+    let _ = h.act("drag_end")
+    let _ = h.submit("pan", "", pairs([("dx", "0.01"), ("dy", "0")]))
+    let _ = h.act("drag_end")
+    assert h.app.editor.past.len() == 6
+    let _ = h.act("undo")
+    let _ = h.act("undo")
+    assert h.app.editor.comp.style.pan_x == 0.5 && h.app.editor.comp.style.text.color == "#d1495b"
+    let _ = h.act("undo")
+    assert h.app.editor.comp.style.text.color == "#000000"
+    let _ = h.act("undo")
+    let _ = h.act("undo")
+    assert h.app.editor.comp.style.text.size == 90.0
+    let _ = h.act("undo")
+    assert h.app.editor.comp == first && h.app.editor.past.is_empty()
+    let _ = h.act("undo")
+    assert h.app.editor.comp == first
+}
+
+test "Undo brings back the quote and the image before a random pick or a reset" {
+    let h = composed()
+    let old = h.app.editor.comp.clone()
+    let _ = h.act("compose", "repo-list:2")
+    let _ = h.act("reset")
+    assert h.app.editor.comp != old
+    let _ = h.act("undo")
+    let _ = h.act("undo")
+    assert h.app.editor.comp == old
+}
+
+test "Undo keeps the last changes only, and a lower size limit holds" {
+    let h = composed()
+    let _ = h.act("size", "", "3840x2160")
+    for i in 0..MAX_STEPS + 5 { let _ = h.act("color", "text.color", if i % 2 == 0 { "#000000" } else { "#ffffff" }) }
+    assert h.app.editor.past.len() == MAX_STEPS
+    h.app.settings.max_megapixels = 4
+    let _ = h.act("undo")
+    assert h.app.editor.comp.style.width != 3840
+}
+
+test "the gestures are explained once" {
+    let h = composed()
+    let _ = h.act("preview_open")
+    assert h.app.toast.contains("pinch") && h.app.settings.gestures_seen
+    let _ = h.act("toast_close")
+    let _ = h.act("preview_close")
+    let _ = h.act("preview_open")
+    assert h.app.toast.is_empty()
+}

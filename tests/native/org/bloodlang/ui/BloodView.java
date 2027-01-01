@@ -72,6 +72,12 @@ public final class BloodView {
         int x = (int) ((n.x + n.w / 2) * 16), y = (int) ((n.y + n.h / 2) * 16);
         send(4, 0, x, y, null); send(5, 0, x, y, null);
     }
+    /** Two fingers around `x` and `y`, as the real view sends them: first without a way, then with one. */
+    public void pinch(float x, float y, float ratio) {
+        int a = (int) (x * 16), b = (int) (y * 16);
+        send(259, Float.floatToIntBits(1), a, b, null);
+        send(259, Float.floatToIntBits(ratio), a, b, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(-16).putInt(0).array());
+    }
     public void write(Node n, String text) { send(264, 7, (int) n.key, (int) (n.key >>> 32), text.getBytes(StandardCharsets.UTF_8)); }
     public void back() { send(7, 0, 27, 4, null); send(18, 0, 27, 4, null); }
     /** The field the keyboard would open for, or null. */

@@ -6,8 +6,8 @@ Run on 2027-01-01 on Linux x86-64 with Blood 0.0.25, Node.js 22 and Java 21.
 | --- | --- |
 | `blood check` | ok |
 | `blood lint` | 0 findings. Four rules are switched off in `blood-lint.json` |
-| `blood test qw`, `blood test qw.native` | 161 and 27 passed, 0 failed. The first number includes the second |
-| `node tests/native/run.mjs` | 68 of 68 checks passed |
+| `blood test qw`, `blood test qw.native` | 176 and 33 passed, 0 failed. The first number includes the second |
+| `node tests/native/run.mjs` | 71 of 71 checks passed |
 
 The lint rules switched off are `swappable_str_params`, `silent_catch`, `silent_try_discard` and `conditional_assert`.
 
@@ -27,6 +27,7 @@ A folder with three pictures, one more two folders deeper, one damaged file, one
 A stand-in lists that folder, so Android's own folder access was not tested.
 Two web addresses must become stored images with one request each, and an address of a page must report why it failed.
 It also checks thumbnails, a typed quote, a 1080 x 2400 JPEG, the lock screen target, Back, a restart, an interrupted save, size limits and refused HTTP.
+A pinch must zoom the image in the full-screen preview, first in a small drawing and then in a sharp one. Undo must bring back the same pixels. How smooth gestures are on a phone was not measured.
 One run with `-Xcheck:jni` gave no warning about the app's own calls. Text drawing by Java's desktop classes gave 495.
 
 ## Wikiquote

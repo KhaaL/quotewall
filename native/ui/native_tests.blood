@@ -547,3 +547,140 @@ test "four tabs share one row, and position and size open under Text and Export"
         }
     }
 }
+
+/// A full-screen preview of a quote that fills 0.5 by 0.2 of the screen, in its middle.
+fn full_desk(size: ui.Size) -> Desk {
+    let m = ready(3)
+    m.size = size
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    feed(mut m, "quote_use", m.app.data.book.quotes[0].id.clone())
+    feed(mut m, "preview_open")
+    feed(mut m, "toast_close")
+    m.app.editor.report = qw.Report { bx: 0.25, by: 0.4, bw: 0.5, bh: 0.2, ax: 0.05, ay: 0.05, aw: 0.9, ah: 0.9 }
+    m.app.editor.comp.style.max_width = 0.7
+    desk(move m)
+}
+
+fn Desk.stroke(mut d: Desk, x: f32, y: f32, dx: f32, dy: f32) {
+    d.input(.Down { x, y })
+    // The first step only passes the reach of a tap.
+    d.input(.Move { x: x + 10.0, y })
+    d.input(.Move { x: x + 10.0 + dx, y: y + dy })
+    d.input(.Up { x: x + 10.0 + dx, y: y + dy })
+}
+
+fn Desk.tap(mut d: Desk, x: f32, y: f32) {
+    d.input(.Down { x, y })
+    d.input(.Up { x, y })
+}
+
+test "the message about gestures is on the full-screen preview and can be dismissed" {
+    let d = full_desk(ui.Size { w: 412.0, h: 892.0 })
+    d.m.app.toast = "Drag"
+    d.draw()
+    let .Some(x) = d.scene.rect_of(ui.key("root").child("full").child("toasts").child("toast").child("close")) else { assert false; return }
+    d.tap(x.x + 22.0, x.y + 22.0)
+    assert d.m.app.toast.is_empty() && d.m.full()
+}
+
+test "in full screen a drag moves what it starts on" {
+    for size in [ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let d = full_desk(size)
+        let r = d.m.full_rect()
+        let old = d.m.app.editor.comp.style.clone()
+        d.stroke(r.x + r.w * 0.5, r.y + r.h * 0.5, 0.0, r.h * 0.1)
+        let s = d.m.app.editor.comp.style.clone()
+        assert s.y > old.y + 0.05 && s.pan_x == old.pan_x && d.m.full()
+        d.stroke(r.x + r.w * 0.5, r.y + r.h * 0.15, r.w * 0.1, 0.0)
+        let t = d.m.app.editor.comp.style.clone()
+        assert t.pan_x < old.pan_x && t.y == s.y && t.x == s.x && d.m.full()
+        // Undo appears after a gesture.
+        let bar = ui.key("root").child("full").child("tools").child("bar")
+        assert d.scene.rect_of(bar).is_some()
+        feed(mut d.m, "undo")
+        feed(mut d.m, "undo")
+        d.draw()
+        assert d.m.app.editor.comp.style == old
+    }
+}
+
+test "a tap on the quote shows its tools, and a tap beside it hides them, then closes" {
+    for size in [ui.Size { w: 412.0, h: 892.0 }, ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 1000.0, h: 700.0 }] {
+        let d = full_desk(size)
+        let r = d.m.full_rect()
+        let bar = ui.key("root").child("full").child("tools").child("bar")
+        assert d.scene.rect_of(bar).is_none()
+        d.tap(size.w / 2.0, size.h / 2.0)
+        assert d.m.chosen && d.m.full()
+        let .Some(b) = d.scene.rect_of(bar) else { assert false; return }
+        assert b.x >= 0.0 && b.x + b.w <= size.w && b.y + b.h <= size.h && b.h >= 44.0
+        // The buttons do not close the preview.
+        d.tap(b.x + 30.0, b.y + 30.0)
+        assert d.m.menu is .List { .. } && d.m.full()
+        d.m.back()
+        provide { qw.Clock.Fixed } { d.m.run() }
+        d.draw()
+        assert d.m.menu is .None && d.m.chosen
+        d.tap(r.x + r.w / 2.0, r.y + r.h * 0.15)
+        assert !d.m.chosen && d.m.full()
+        d.tap(r.x + r.w / 2.0, r.y + r.h * 0.15)
+        assert !d.m.full()
+    }
+}
+
+test "the handles of a chosen quote follow the finger" {
+    let d = full_desk(ui.Size { w: 412.0, h: 892.0 })
+    let r = d.m.full_rect()
+    d.tap(206.0, 446.0)
+    // The frame is 0.7 of 0.9 wide and stands in the middle.
+    let right = r.x + r.w * (0.5 + 0.315)
+    d.input(.Down { x: right, y: 446.0 })
+    d.input(.Move { x: right - 10.0, y: 446.0 })
+    d.input(.Move { x: right - 10.0 - r.w * 0.09, y: 446.0 })
+    assert (d.m.app.editor.comp.style.max_width - 0.5).abs() < 0.01 && d.m.grip == .Right
+    d.input(.Up { x: right - 10.0 - r.w * 0.09, y: 446.0 })
+    assert d.m.chosen && d.m.app.editor.comp.style.x == 0.5
+    d.m.app.editor.comp.style.x = 0.0
+    d.m.app.editor.comp.style.max_width = 0.7
+    d.draw()
+    // A quote at the left edge grows to the right only.
+    assert d.m.grip_at(0.05, 0.5, 1.0 / 412.0, 1.0 / 892.0) == .Quote
+    assert d.m.grip_at(0.68, 0.5, 1.0 / 412.0, 1.0 / 892.0) == .Right
+}
+
+test "two fingers resize what they start on, in full screen only" {
+    let d = full_desk(ui.Size { w: 412.0, h: 892.0 })
+    let old = d.m.app.editor.comp.style.clone()
+    d.m.pinch(1.0, 206.0, 446.0, 0.0, 0.0, true)
+    // The fingers can leave the quote.
+    d.m.pinch(1.2, 206.0, 100.0, 0.0, 0.0, false)
+    provide { qw.Clock.Fixed } { d.m.run() }
+    assert d.m.app.editor.comp.style.text.size > old.text.size * 1.19 && d.m.app.editor.comp.style.zoom == 1.0
+    d.m.pinch(1.0, 206.0, 100.0, 0.0, 0.0, true)
+    d.m.pinch(1.5, 206.0, 100.0, 4.0, 0.0, false)
+    provide { qw.Clock.Fixed } { d.m.run() }
+    assert (d.m.app.editor.comp.style.zoom - 1.5).abs() < 0.001 && d.m.app.editor.past.len() >= 2
+    feed(mut d.m, "preview_close")
+    let now = d.m.app.editor.comp.clone()
+    d.m.pinch(1.0, 206.0, 446.0, 0.0, 0.0, true)
+    d.m.pinch(2.0, 206.0, 446.0, 0.0, 0.0, false)
+    provide { qw.Clock.Fixed } { d.m.run() }
+    assert d.m.app.editor.comp == now
+}
+
+test "Undo stands beside the preview once there is something to take back" {
+    let m = ready(3)
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    m.app.editor.past.clear()
+    let d = desk(move m)
+    let button = ui.key("root").child("frame").child("studio").child("stage").child("row").child("undo")
+    let .Some(p) = d.scene.rect_of(grab_id()) else { assert false; return }
+    assert d.scene.rect_of(button).is_none()
+    feed(mut d.m, "style", "grayscale", "true")
+    d.draw()
+    let .Some(u) = d.scene.rect_of(button) else { assert false; return }
+    let .Some(q) = d.scene.rect_of(grab_id()) else { assert false; return }
+    assert q.x == p.x && q.w == p.w && u.w >= 44.0
+    d.tap(u.x + 22.0, u.y + 22.0)
+    assert !d.m.app.editor.comp.style.grayscale && !d.m.full()
+}

@@ -39,7 +39,7 @@ priv fn outline(mut c: ui.canvas.Ctx, w: f32, h: f32, x: f64, y: f64, bw: f64, b
 }
 
 /// How close the dragged text comes to a line before it snaps, in points.
-const SNAP_REACH: f32 = 6.0
+pub const SNAP_REACH: f32 = 6.0
 
 /// The line that the dragged text has snapped to. The dark edge keeps it visible on a bright image.
 priv fn guide(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
@@ -53,12 +53,14 @@ priv fn Native.preview(m: Native, mut v: ui.View<Msg>, w: f32, h: f32) {
     let r = m.app.editor.report
     // The warning sign stands beside the preview, where it hides nothing and a touch does not drag the text.
     let soft = r.scale > 1.05
-    let side: f32 = if soft { 44.0 } else { 0.0 }
+    let back = !m.app.editor.past.is_empty()
+    // Both sides keep their room, so that the preview does not jump when a button appears.
+    let side: f32 = 44.0
     let k = std.num.min<f32>((w - side * 2.0) / s.width.to_f32(), h / s.height.to_f32())
     let pw = s.width.to_f32() * k
     let ph = s.height.to_f32() * k
     v.row("row", ui.Box { h: .Fixed { pt: ph }, justify: .Center }) { mut v =>
-        if soft { v.spacer("even", .Fixed { pt: side }, .Fixed { pt: 1.0 }) }
+        if back { m.icon_button(mut v, "undo", "undo", "Undo", false, act("undo")) } else { v.spacer("even", .Fixed { pt: side }, .Fixed { pt: 1.0 }) }
         v.stack("frame", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v =>
             m.photo(mut v, PREVIEW, pw, ph, 8.0)
             // Outlines belong to the screen, so exports never have them.
@@ -72,17 +74,7 @@ priv fn Native.preview(m: Native, mut v: ui.View<Msg>, w: f32, h: f32) {
             }
             v.decorative()
             v.rect("grab", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
-            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
-                let x = ev.x / pw
-                let y = ev.y / ph
-                let far = (ev.dx * ev.dx + ev.dy * ev.dy).sqrt()
-                match ev.kind {
-                    .Start => .Some(.Drag { x, y, far, start: true, near_x: SNAP_REACH / pw, near_y: SNAP_REACH / ph }),
-                    .Move => .Some(.Drag { x, y, far, start: false, near_x: SNAP_REACH / pw, near_y: SNAP_REACH / ph }),
-                    .End => .Some(.DragEnd { lifted: true }),
-                    .Cancel => .Some(.DragEnd { lifted: false }),
-                }
-            })
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { touch(ev, ev.x / pw, ev.y / ph, pw, ph) })
             // A drag swallows the click, so this one comes from screen readers only.
             v.on_click(.Full)
             v.describe_image(qw.describe(m.app.editor.comp))
@@ -96,22 +88,145 @@ priv fn Native.preview(m: Native, mut v: ui.View<Msg>, w: f32, h: f32) {
                 }
                 m.cover(mut v, "This image will look soft", act("soft_note"))
             }
-        }
+        } else { v.spacer("odd", .Fixed { pt: side }, .Fixed { pt: 1.0 }) }
     }
 }
 
-/// The composition alone on the whole screen, behind the system bars. A tap or Back closes it.
-fn Native.full_preview(m: Native, mut v: ui.View<Msg>) {
+/// A rectangle in fractions of the output.
+@derive(Copy)
+pub struct Span {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// The quote with its author line, where the style puts it now. The size is that of the last drawing.
+pub fn Native.block(m: Native) -> Span {
+    let r = m.app.editor.report
+    let s = m.app.editor.comp.style
+    Span { x: r.ax + (r.aw - r.bw) * s.x, y: r.ay + (r.ah - r.bh) * s.y, w: r.bw, h: r.bh }
+}
+
+/// The frame of the chosen quote, as wide as its lines may get.
+pub fn Native.block_frame(m: Native) -> Span {
+    let r = m.app.editor.report
+    let s = m.app.editor.comp.style
+    let w = std.f64.max(r.aw * s.max_width, r.bw)
+    Span { x: r.ax + (r.aw - w) * s.x, w, ..m.block() }
+}
+
+/// Centers of the two handles as fractions of the output. `dp_x` is one dp. At the edge of the screen, Android takes
+/// touches for its Back gesture, so the handles keep away from it. A side that the width does not move has none.
+priv fn Native.handles(m: Native, dp_x: f64) -> [Option<f64>; 2] {
+    let f = m.block_frame()
+    let x = m.app.editor.comp.style.x
+    [if x < 0.25 { .None } else { .Some(std.f64.max(f.x, dp_x * 36.0)) }, if x > 0.75 { .None } else { .Some(std.f64.min(f.x + f.w, 1.0 - dp_x * 36.0)) }]
+}
+
+/// Whether `x` and `y` lie on the quote or within `near_x` and `near_y` of it.
+pub fn Native.on_quote(m: Native, x: f64, y: f64, near_x: f64, near_y: f64) -> bool {
+    let b = if m.chosen { m.block_frame() } else { m.block() }
+    b.w > 0.0 && !m.app.editor.comp.quote.is_empty() && x >= b.x - near_x && x <= b.x + b.w + near_x && y >= b.y - near_y && y <= b.y + b.h + near_y
+}
+
+/// What a finger that goes down at `x` and `y` holds. `dp_x` and `dp_y` are one dp.
+pub fn Native.grip_at(m: Native, x: f64, y: f64, dp_x: f64, dp_y: f64) -> Grip {
+    if m.chosen {
+        let b = m.block()
+        let sides = m.handles(dp_x)
+        if (y - b.y - b.h / 2.0).abs() <= dp_y * 26.0 {
+            if sides[0] is .Some(at) { if (x - at).abs() <= dp_x * 24.0 { return .Left } }
+            if sides[1] is .Some(at) { if (x - at).abs() <= dp_x * 24.0 { return .Right } }
+        }
+    }
+    if m.on_quote(x, y, dp_x * 12.0, dp_y * 12.0) { .Quote } else { .Image }
+}
+
+/// Where the composition stands in the full-screen preview.
+pub fn Native.full_rect(m: Native) -> ui.Rect {
     let s = m.app.editor.comp.style
     let k = std.num.min<f32>(m.size.w / s.width.to_f32(), m.size.h / s.height.to_f32())
+    let w = s.width.to_f32() * k
+    let h = s.height.to_f32() * k
+    ui.Rect { x: (m.size.w - w) / 2.0, y: (m.size.h - h) / 2.0, w, h }
+}
+
+/// The composition alone on the whole screen, behind the system bars. One finger moves the quote or the image, two
+/// resize them. A tap beside the quote or Back closes it.
+fn Native.full_preview(m: Native, mut v: ui.View<Msg>) {
+    let r = m.full_rect()
     v.stack("full", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0)) }) }) { mut v =>
         v.col("middle", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
-            m.photo(mut v, PREVIEW, s.width.to_f32() * k, s.height.to_f32() * k, 0.0)
+            v.stack("frame", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+                m.photo(mut v, PREVIEW, r.w, r.h, 0.0)
+                v.canvas_static("marks", ui.Size { w: r.w, h: r.h }) { mut c => m.marks(mut c, r.w, r.h) }
+                v.decorative()
+            }
         }
         let clear = ui.Color.clear()
         let st = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0), color: .Some(clear) })
         v.button_box("close", "Close the full-screen preview", .Fill, .Fill, st, act("preview_close"))
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { touch(ev, (ev.x - r.x) / r.w, (ev.y - r.y) / r.h, r.w, r.h) })
         v.key(.Escape, ui.Mods {}, act("preview_close"))
+        m.quote_tools(mut v)
+        m.toast(mut v)
+    }
+}
+
+/// A finger on a preview that is `w` by `h` dp, at the fractions `x` and `y` of it.
+priv fn touch(ev: ui.DragEvent, x: f32, y: f32, w: f32, h: f32) -> Option<Msg> {
+    let far = (ev.dx * ev.dx + ev.dy * ev.dy).sqrt()
+    match ev.kind {
+        .Start => .Some(.Drag { x, y, far, start: true, near_x: SNAP_REACH / w, near_y: SNAP_REACH / h }),
+        .Move => .Some(.Drag { x, y, far, start: false, near_x: SNAP_REACH / w, near_y: SNAP_REACH / h }),
+        .End => .Some(.DragEnd { lifted: true }),
+        .Cancel => .Some(.DragEnd { lifted: false }),
+    }
+}
+
+/// Lines and handles over the full-screen preview. They belong to the screen, so exports never have them.
+priv fn Native.marks(m: Native, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let moves = m.dragging && m.grip == .Quote
+    if m.chosen && m.block().w > 0.0 {
+        let f = m.block_frame()
+        outline(mut c, w, h, f.x, f.y, f.w, f.h, if m.app.editor.report.overflow { 0xff9d8f } else { 0xffffff })
+        let y = (f.y + f.h / 2.0).to_f32() * h
+        for side in m.handles(1.0 / w.to_f64()) {
+            if side is .Some(x) { for p in [(28.0f32, 0x000000u32, 0.45f32), (22.0, 0xffffff, 1.0)] {
+                let at = ui.canvas.Pt.new(x.to_f32() * w, y)
+                c.line(ui.canvas.Pt.new(at.x, y - 8.0), ui.canvas.Pt.new(at.x, y + 8.0), ui.canvas.StrokeStyle { width: p.0 * 0.5, ink: rgb(p.1).with_alpha(p.2), caps: ui.CAP_ROUND })
+            } }
+        }
+    } else if moves {
+        let b = m.block()
+        outline(mut c, w, h, b.x, b.y, b.w, b.h, if m.app.editor.report.overflow { 0xff9d8f } else { 0xffffff })
+    }
+    if moves {
+        if m.app.editor.guide_x is .Some(x) { guide(mut c, x.to_f32() * w, 0.0, x.to_f32() * w, h) }
+        if m.app.editor.guide_y is .Some(y) { guide(mut c, 0.0, y.to_f32() * h, w, y.to_f32() * h) }
+    }
+}
+
+/// Buttons for the chosen quote, and Undo after a gesture. They stand at the end of the screen that the quote leaves free.
+priv fn Native.quote_tools(m: Native, mut v: ui.View<Msg>) {
+    let e = m.app.editor
+    if m.dragging { return }
+    let items: Vec<Item> = []
+    if m.chosen {
+        items.push(item("Font", .Plain, .Open { menu: .List { title: "Font", act: "style", id: "text.family", cur: e.comp.style.text.family.clone(), items: fonts() } }))
+        items.push(item("Color", .Plain, .Open { menu: .Color { title: "Color", id: "text.color" } }))
+        if m.app.data.book.find(e.comp.quote_id).is_some() { items.push(item("Edit", .Plain, act("quote_edit", e.comp.quote_id, "use"))) }
+    }
+    if (m.chosen || m.touched) && !e.past.is_empty() { items.push(item("Undo", .Plain, act("undo"))) }
+    if items.is_empty() { return }
+    let b = m.block()
+    let low = b.w > 0.0 && b.y + b.h / 2.0 > 0.6
+    let edges = ui.Insets { left: m.edges.left + 16.0, top: m.edges.top + 12.0, right: m.edges.right + 16.0, bottom: m.edges.bottom + 16.0 }
+    let w = m.size.w - edges.left - edges.right - 16.0
+    v.col("tools", ui.Box { w: .Fill, h: .Fill, justify: if low { .Start } else { .End }, align: .Center, pad: edges }) { mut v =>
+        let face = v.style(ui.Style { bg: .Some(rgb(m.look.bg)), radius: RADIUS + 8.0, blocks_input: true, pad: ui.Insets.all(8.0) })
+        v.col("bar", ui.Box { w: .Hug, h: .Hug, style: face }) { mut v => m.buttons(mut v, "row", w, items) }
     }
 }
 
@@ -274,7 +389,7 @@ priv fn Native.place_part(m: Native, mut v: ui.View<Msg>) {
             }
         }
     }
-    m.note(mut v, "tip", "You can also drag the text in the preview.")
+    m.note(mut v, "tip", "Tap the preview to drag, resize and widen the text with your fingers.")
     m.select(mut v, "align", "style", "align", "Alignment", s.align, [choice("left", "Left"), choice("center", "Center"), choice("right", "Right")])
     m.set(mut v, "max_width", "Text width", s.max_width * 100.0, 20, 100, "%")
     m.flag(mut v, "safe_area", "Keep text in the safe area", s.safe_area)

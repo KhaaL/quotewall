@@ -287,6 +287,8 @@ fn Native.slider(m: Native, mut v: ui.View<Msg>, key: str, label: str, value: f6
             v.describe_range(now.to_f32(), lo.to_f32(), hi.to_f32(), true, true)
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 let tap = ev.kind is .End && ev.dx.abs() < 8.0 && ev.dy.abs() < 8.0
+                // The next slide is a step of its own for Undo.
+                if ev.kind is .End && !tap { return .Some(act("settled")) }
                 if !tap && !(ev.kind is .Move && ev.dx.abs() >= 8.0) { return .None }
                 let r = ui.clamp01((ev.x - ev.rect.x - 12.0) / std.num.max<f32>(ev.rect.w - 24.0, 1.0))
                 let next = lo + (r * (hi - lo).to_f32() + 0.5).to_i64()

@@ -144,6 +144,15 @@ pub struct Editor {
     pub seq: u32 = 0
     pub last: str = ""
     pub filename: str = "quotewall"
+    /// A gesture is changing the composition, so the full-screen preview is drawn with fewer pixels.
+    pub moving: bool = false
+    /// Counts the events of pinches. `timing` tells that a timer waits for the end of one.
+    pub pinches: u32 = 0
+    pub timing: bool = false
+    /// Earlier compositions for Undo, the last one at the end.
+    pub past: Vec<Composition> = []
+    /// The change that the next event may continue.
+    pub step: str = ""
     /// The running export stage, empty when idle.
     pub stage: str = ""
 }

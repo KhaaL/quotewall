@@ -16,13 +16,17 @@ pub enum Menu {
     Color { title: str, id: str }
 }
 
+/// What a finger on the preview holds.
+@derive(Copy, Eq)
+pub enum Grip { None, Quote, Image, Left, Right }
+
 pub enum Msg {
     /// Sends an event to the core.
     Act { act: str, id: str, value: str }
     /// Sends an event with the text fields and choices on screen.
     Submit { act: str, id: str, value: str }
     Place { x: str, y: str }
-    /// Moves the quote by a pointer position given as fractions of the preview. `far` is the
+    /// Moves what the finger holds by a pointer position given as fractions of the preview. `far` is the
     /// distance in dp from where the finger went down.
     /// The text snaps to lines within `near_x` and `near_y`, also fractions.
     Drag { x: f32, y: f32, far: f32, start: bool, near_x: f32, near_y: f32 }
@@ -107,6 +111,13 @@ pub struct Native {
     pub grab_y: f32 = 0.0
     /// The finger on the preview went further than a tap does.
     pub dragging: bool = false
+    pub grip: Grip = .None
+    /// What the running pinch resizes.
+    pub pinched: Grip = .None
+    /// The full-screen preview shows the quote's frame and tools.
+    pub chosen: bool = false
+    /// A gesture changed something since the preview filled the screen, so Undo is offered there.
+    pub touched: bool = false
     /// The system bars were last asked to suit a dark page.
     pub bars: bool = false
     pub queue: Vec<qw.Event> = []
@@ -155,19 +166,19 @@ fn Native.take(mut m: Native, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Place { x, y } => { m.queue.push(qw.Event { act: "place", fields: [qw.Pair { k: "x", v: x.clone() }, qw.Pair { k: "y", v: y.clone() }] }) },
         .Drag { x, y, far, start, near_x, near_y } => {
-            if start { m.dragging = false }
-            if m.dragging {
-                let dx = (x - m.grab_x).to_f64()
-                let dy = (y - m.grab_y).to_f64()
-                m.queue.push(qw.Event { act: "drag", fields: [qw.Pair { k: "dx", v: "$dx" }, qw.Pair { k: "dy", v: "$dy" }, qw.Pair { k: "near_x", v: "$near_x" }, qw.Pair { k: "near_y", v: "$near_y" }] })
+            if start {
+                m.dragging = false
+                m.grip = if m.full() { m.grip_at(x.to_f64(), y.to_f64(), near_x.to_f64() / SNAP_REACH.to_f64(), near_y.to_f64() / SNAP_REACH.to_f64()) } else { .Quote }
             }
+            if m.dragging { m.drag_by((x - m.grab_x).to_f64(), (y - m.grab_y).to_f64(), near_x, near_y) }
             if far > TAP_REACH { m.dragging = true }
             m.grab_x = x
             m.grab_y = y
         },
         .DragEnd { lifted } => {
-            if m.dragging { m.queue.push(event("drag_end")) } else if lifted { m.show_full(mut cmds) }
+            if m.dragging { m.queue.push(event("drag_end")) } else if lifted { m.tapped(mut cmds) }
             m.dragging = false
+            m.grip = .None
         },
         .Full => m.show_full(mut cmds),
         .Open { menu } => {
@@ -198,6 +209,57 @@ fn Native.take(mut m: Native, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 priv fn Native.show_full(mut m: Native, mut cmds: ui.Cmds<Msg>) {
     m.queue.push(event("preview_open"))
     cmds.focus(ui.Id.none())
+}
+
+/// A tap opens the full-screen preview. There, one on the quote shows its tools, and one beside it hides them or
+/// closes the preview.
+priv fn Native.tapped(mut m: Native, mut cmds: ui.Cmds<Msg>) {
+    if !m.full() {
+        m.show_full(mut cmds)
+    } else if m.grip == .Quote {
+        m.chosen = !m.chosen
+    } else if m.chosen {
+        m.chosen = m.grip != .Image
+    } else {
+        m.queue.push(event("preview_close"))
+    }
+}
+
+priv fn Native.drag_by(mut m: Native, dx: f64, dy: f64, near_x: f32, near_y: f32) {
+    let x = m.app.editor.comp.style.x
+    let way: Vec<qw.Pair> = [qw.Pair { k: "dx", v: "$dx" }, qw.Pair { k: "dy", v: "$dy" }]
+    match m.grip {
+        .None => { return },
+        .Image => m.queue.push(qw.Event { act: "pan", fields: way }),
+        // The block grows on both sides, by shares that depend on where it stands. This keeps the edge at the finger.
+        .Left => m.queue.push(qw.Event { act: "widen", fields: [qw.Pair { k: "dx", v: "${-dx / std.f64.max(x, 0.25)}" }] }),
+        .Right => m.queue.push(qw.Event { act: "widen", fields: [qw.Pair { k: "dx", v: "${dx / std.f64.max(1.0 - x, 0.25)}" }] }),
+        .Quote => {
+            way.push(qw.Pair { k: "near_x", v: "$near_x" })
+            way.push(qw.Pair { k: "near_y", v: "$near_y" })
+            m.queue.push(qw.Event { act: "drag", fields: way })
+        },
+    }
+    m.touched = true
+}
+
+/// Two fingers on the full-screen preview. `x` and `y` are their middle and `dx` and `dy` its way, all in dp.
+/// `start` is true when the second finger went down. Android reports no end.
+pub fn Native.pinch(mut m: Native, ratio: f32, x: f32, y: f32, dx: f32, dy: f32, start: bool) {
+    if !m.full() || m.app.dialog != .None || !(m.menu is .None) {
+        m.pinched = .None
+        return
+    }
+    let r = m.full_rect()
+    let at_x = ((x - r.x) / r.w).to_f64()
+    let at_y = ((y - r.y) / r.h).to_f64()
+    if start { m.pinched = if m.on_quote(at_x, at_y, 32.0 / r.w.to_f64(), 32.0 / r.h.to_f64()) { .Quote } else { .Image } }
+    if m.pinched == .None { return }
+    let e = event("pinch", if m.pinched == .Quote { "quote" } else { "image" })
+    for p in [("ratio", ratio.to_f64()), ("x", at_x), ("y", at_y), ("dx", (dx / r.w).to_f64()), ("dy", (dy / r.h).to_f64())] { e.fields.push(qw.Pair { k: p.0.clone(), v: "${p.1}" }) }
+    e.fields.push(qw.Pair { k: "start", v: "$start" })
+    m.queue.push(move e)
+    if !start { m.touched = true }
 }
 
 /// Whether the preview covers the screen.
@@ -259,6 +321,10 @@ pub fn Native.settle(mut m: Native) {
     let bars = look.dark || m.full()
     if bars != m.bars { m.wants.push(.Bars { dark: bars }) }
     m.bars = bars
+    if !m.full() {
+        m.chosen = false
+        m.touched = false
+    }
     m.look = look
     m.settle_fields()
     m.settle_pictures()

@@ -101,7 +101,8 @@ pub fn event(h: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64, reduced: bo
 }
 
 priv fn Shell.on_preview(s: Shell, x: f32, y: f32) -> bool {
-    if s.app.app.dialog != .None || s.app.full() || !(s.app.menu is .None) { return false }
+    if s.app.app.dialog != .None || !(s.app.menu is .None) { return false }
+    if s.app.full() { return true }
     let .Some(r) = s.surface.inner.window.rect_of(qw.native.grab_id()) else { return false }
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
@@ -149,7 +150,15 @@ priv fn Shell.take(mut s: Shell, h: u64, ev: ui.engine.HostEvent, text: [u8]) ne
             return
         },
         // The page moves with `EV_EDGES`, which reports every step of the keyboard as well.
-        ui.android.EV_IME | ui.android.EV_PINCH | ui.android.EV_BACK => { return },
+        ui.android.EV_IME | ui.android.EV_BACK => { return },
+        // `mods` holds the bits of the new distance divided by the last one, `a` and `b` the middle. The bytes hold its
+        // way, and there are none when the second finger goes down. Lengths are sixteenths of a dp.
+        ui.android.EV_PINCH => {
+            let start = text.len() < 8
+            let way = if start { (0.0f32, 0.0f32) } else { (std.bytes.load_i32_le(text, 0).to_f32() / 16.0, std.bytes.load_i32_le(text, 4).to_f32() / 16.0) }
+            s.app.pinch(std.f32.from_bits(ev.mods), ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, way.0, way.1, start)
+            return
+        },
         ui.engine.EV_RESIZE => {
             let size = ui.Size { w: ev.a.to_f32() / 16.0, h: ev.b.to_f32() / 16.0 }
             if size != s.app.size {

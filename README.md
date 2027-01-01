@@ -43,6 +43,19 @@ The import shows new, duplicate and invalid entries first.
 | CSV | Header `quote,author,collection,tags,source,url,language`. Only `quote` is required |
 | TXT | One quote per line |
 
+## Gestures
+
+A tap on the preview in Create fills the screen. There, fingers edit the wallpaper:
+
+| Gesture | On the quote | On the image |
+| --- | --- | --- |
+| Drag | Moves it | Moves it |
+| Two fingers | Change the text size | Zoom |
+| Drag a side handle | Changes the text width | |
+| Tap | Shows or hides the handles, "Font", "Color" and "Edit" | Hides them, or closes full screen |
+
+"Undo" takes back the last 30 changes.
+
 ## Where data is kept
 
 - Quotes, favorites and copied images are in the app's own storage. Removing the app deletes them.

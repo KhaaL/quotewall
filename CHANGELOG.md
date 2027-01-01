@@ -2,6 +2,15 @@
 
 Versions before 0.20.0 were private. Their code is not in this repository.
 
+## 0.21.0, 2027-01-01
+
+- The full-screen preview takes gestures. A drag moves the quote or the image, whichever it starts on. Two fingers change the text size or the image zoom.
+- A tap on the quote in full screen shows a frame with two side handles for the text width, and the buttons "Font", "Color" and "Edit". A tap beside the quote hides them, and the next one closes full screen.
+- "Undo" takes back the last 30 changes in Create, one drag or slide at a time. It stands beside the preview, and in full screen after a gesture. Closing the app clears it.
+- The first time in full screen, a message names the gestures.
+- During a gesture the full-screen preview is drawn with fewer pixels, and sharp again afterwards.
+- The sliders stay, for exact values and for TalkBack.
+
 ## 0.20.0, 2027-01-01
 
 - The source "Skeletor" with its 567 quotes is removed, because no permission for them is recorded. The account `@skeletor@mas.to` can still be added under Settings, Add a quote source.

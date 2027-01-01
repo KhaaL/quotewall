@@ -16,8 +16,10 @@ pub fn App.send(mut a: App, e: Event) -> bool needs { Clock } {
 }
 
 priv fn App.handle(mut a: App, e: Event) -> bool needs { Clock } {
+    let before = a.editor.comp.clone()
     let known = a.on_host(e) || a.on_navigation(e) || a.on_wallpapers(e) || a.on_quotes(e) || a.on_editor(e) || a.on_settings(e)
     a.preview()
+    a.note_step(e, before)
     known
 }
 
@@ -60,6 +62,7 @@ priv fn App.on_host(mut a: App, e: Event) -> bool needs { Clock } {
         "timer" => {
             let (kind, rest) = split_id(e.id)
             if kind == "toast" && rest == "${a.toast_seq}" { a.toast = "" }
+            if kind == "pinch" { a.pinch_timer(rest) }
         },
         "save_err" => { a.say("Your last change could not be saved: ${e.value}. Export a backup from Settings.") },
         "net" => {
@@ -395,7 +398,8 @@ priv fn App.on_file(mut a: App, e: Event) needs { Clock } {
 priv fn App.on_editor(mut a: App, e: Event) -> bool needs { Clock } {
     match e.act {
         "tab" => { a.editor.tab = e.id.clone() },
-        "style" => {
+        // A slider sends many styles for one step of Undo. A color from the palette is a step of its own.
+        "style" | "color" => {
             let c = a.editor.comp.clone()
             if !set_style(mut c, e.id, e.value) { return false }
             a.editor.comp = move c
@@ -407,11 +411,25 @@ priv fn App.on_editor(mut a: App, e: Event) -> bool needs { Clock } {
             a.editor.comp.style.align = if a.editor.comp.style.x < 0.25 { "left" } else if a.editor.comp.style.x > 0.75 { "right" } else { "center" }
             a.save("editor")
         },
+        "undo" => { a.undo() },
+        "settled" => { a.editor.step = "" },
+        "pan" => {
+            a.editor.moving = true
+            a.pan_image(e.number("dx", 0.0), e.number("dy", 0.0))
+        },
+        "widen" => {
+            a.editor.moving = true
+            a.widen_text(e.number("dx", 0.0))
+        },
+        "pinch" => { a.pinch(e) },
         "drag" => {
-            a.drag_text(std.num.parse_f64(e.field("dx")) ?? 0.0, std.num.parse_f64(e.field("dy")) ?? 0.0,
-                std.num.parse_f64(e.field("near_x")) ?? 0.0, std.num.parse_f64(e.field("near_y")) ?? 0.0)
+            a.editor.moving = true
+            a.drag_text(e.number("dx", 0.0), e.number("dy", 0.0),
+                e.number("near_x", 0.0), e.number("near_y", 0.0))
         },
         "drag_end" => {
+            a.editor.moving = false
+            a.editor.step = ""
             a.editor.pull = .None
             a.editor.guide_x = .None
             a.editor.guide_y = .None
@@ -421,7 +439,14 @@ priv fn App.on_editor(mut a: App, e: Event) -> bool needs { Clock } {
             let size = (a.editor.report.scale * 100.0 + 0.5).to_u64()
             a.say("This image is enlarged to $size% at this output size and will look soft. Choose a smaller size or a larger image.")
         },
-        "preview_open" => { a.editor.full = true },
+        "preview_open" => {
+            a.editor.full = true
+            if !a.settings.gestures_seen {
+                a.settings.gestures_seen = true
+                a.save("settings")
+                a.say("Drag or pinch the quote or the image. Tap the quote for its font and color.")
+            }
+        },
         "preview_close" => { a.editor.full = false },
         "size" => {
             let parts = e.value.split("x")

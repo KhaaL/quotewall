@@ -1,0 +1,124 @@
+/// Two fingers and single drags on the full-screen preview, and the steps that Undo takes back.
+namespace qw
+
+/// How long after the last pinch the sharp preview is drawn. Android reports no end of a pinch.
+const CALM_MS: u32 = 250
+/// Steps that Undo keeps. They are gone when the app closes.
+pub const MAX_STEPS: u64 = 30
+/// The largest zoom a pinch reaches, as with the slider.
+const MAX_ZOOM: f64 = 5.0
+
+/// Width and height of the placed image as fractions of the output.
+priv fn placed_size(c: Composition) -> Option<(f64, f64)> {
+    if c.backdrop.kind != "image" { return .None }
+    let .Some(w) = c.wallpaper else { return .None }
+    let s = c.style
+    if w.width == 0 || w.height == 0 { return .None }
+    let k = place(s, w.width, w.height, s.width, s.height, s.width).scale
+    .Some((w.width.to_f64() * k / s.width.to_f64(), w.height.to_f64() * k / s.height.to_f64()))
+}
+
+/// The pan that puts the edge of an image of length `size` at `edge`. Without room, `old` stays.
+priv fn pan_to(edge: f64, size: f64, old: f64) -> f64 { if (1.0 - size).abs() < 0.001 { old } else { bound(edge / (1.0 - size), 0.0, 1.0) } }
+
+/// Moves the image with the finger, by fractions of the output.
+pub fn App.pan_image(mut a: App, dx: f64, dy: f64) {
+    let .Some(t) = placed_size(a.editor.comp) else { return }
+    let s = a.editor.comp.style.clone()
+    a.editor.comp.style.pan_x = pan_to((1.0 - t.0) * s.pan_x + bound(dx, -10.0, 10.0), t.0, s.pan_x)
+    a.editor.comp.style.pan_y = pan_to((1.0 - t.1) * s.pan_y + bound(dy, -10.0, 10.0), t.1, s.pan_y)
+}
+
+/// Zooms the image by `ratio`. The place under the fingers, at `x` and `y`, stays there.
+pub fn App.zoom_image(mut a: App, ratio: f64, x: f64, y: f64) {
+    let .Some(old) = placed_size(a.editor.comp) else { return }
+    let s = a.editor.comp.style.clone()
+    a.editor.comp.style.zoom = bound(s.zoom * bound(ratio, 0.1, 10.0), 1.0, std.f64.max(MAX_ZOOM, s.zoom))
+    let .Some(new) = placed_size(a.editor.comp) else { return }
+    let at_x = (bound(x, 0.0, 1.0) - (1.0 - old.0) * s.pan_x) / old.0
+    let at_y = (bound(y, 0.0, 1.0) - (1.0 - old.1) * s.pan_y) / old.1
+    a.editor.comp.style.pan_x = pan_to(bound(x, 0.0, 1.0) - at_x * new.0, new.0, s.pan_x)
+    a.editor.comp.style.pan_y = pan_to(bound(y, 0.0, 1.0) - at_y * new.1, new.1, s.pan_y)
+}
+
+/// Resizes the quote by `ratio`, and its author line with it.
+pub fn App.scale_text(mut a: App, ratio: f64) {
+    let old = a.editor.comp.style.text.size
+    let new = bound(old * bound(ratio, 0.1, 10.0), 10.0, 200.0)
+    a.editor.comp.style.text.size = new
+    if old > 0.0 { a.editor.comp.style.author.size = bound(a.editor.comp.style.author.size * new / old, 10.0, 200.0) }
+}
+
+/// Makes the lines of the quote longer by `by`, a fraction of the output.
+pub fn App.widen_text(mut a: App, by: f64) {
+    let area = a.editor.report.aw
+    if area > 0.001 { a.editor.comp.style.max_width = bound(a.editor.comp.style.max_width + bound(by, -10.0, 10.0) / area, 0.2, 1.0) }
+}
+
+/// The number in field `key`, or `other`.
+fn Event.number(e: Event, key: str, other: f64) -> f64 { std.num.parse_f64(e.field(key)) ?? other }
+
+/// Two fingers moved. The event carries `ratio`, their middle and its way since the last one.
+pub fn App.pinch(mut a: App, e: Event) {
+    if e.field("start") == "true" { a.editor.step = "" }
+    if e.id == "quote" {
+        a.scale_text(e.number("ratio", 1.0))
+    } else {
+        a.pan_image(e.number("dx", 0.0), e.number("dy", 0.0))
+        a.zoom_image(e.number("ratio", 1.0), e.number("x", 0.5), e.number("y", 0.5))
+    }
+    a.editor.moving = true
+    a.editor.pinches += 1
+    if !a.editor.timing {
+        a.editor.timing = true
+        a.wait_for_calm()
+    }
+}
+
+priv fn App.wait_for_calm(mut a: App) { a.cmds.push(.Timer { id: "pinch:${a.editor.pinches}", ms: CALM_MS }) }
+
+/// The timer of a pinch. `seen` is the number of the last pinch when it started.
+pub fn App.pinch_timer(mut a: App, seen: str) {
+    if seen != "${a.editor.pinches}" {
+        a.wait_for_calm()
+        return
+    }
+    a.editor.timing = false
+    a.editor.moving = false
+    a.save("editor")
+}
+
+// ---- Undo ----
+
+/// Names a change that many events make together, such as one drag. Empty for a change of its own.
+priv fn joint_step(e: Event) -> str {
+    match e.act {
+        "drag" | "pan" | "pinch" | "widen" => e.act.clone(),
+        // Numbers come from sliders. A choice from a list is a step of its own.
+        "style" => if (try std.num.parse_f64(e.value)).is_ok() && !e.id.ends_with("weight") || e.value.starts_with("#") { "style:${e.id}" } else { "" },
+        _ => "",
+    }
+}
+
+/// Keeps `before` when `e` changed the composition.
+pub fn App.note_step(mut a: App, e: Event, before: Composition) {
+    // A restored backup can lack the images of earlier compositions.
+    if e.act is "boot" | "restore" { a.editor.past.clear() }
+    if e.act is "boot" | "restore" | "undo" || a.editor.comp == before { return }
+    let step = joint_step(e)
+    if step.is_empty() || step != a.editor.step {
+        if a.editor.past.len() >= MAX_STEPS { let _ = try a.editor.past.remove(0) }
+        a.editor.past.push(before.clone())
+    }
+    a.editor.step = step
+}
+
+/// Takes back the last change of the composition.
+pub fn App.undo(mut a: App) {
+    let c = a.editor.past.pop() catch { _ => return }
+    a.editor.comp = c
+    // The size limit in Settings can be lower now.
+    a.editor.comp.style = a.editor.comp.style.normalized(a.settings.max_megapixels)
+    a.editor.step = ""
+    a.save("editor")
+}

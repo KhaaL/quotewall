@@ -15,3 +15,4 @@ Every element shows state, shows order, or offers an action. Anything else is re
 - Text names the task in plain words. It leaves out how the app is made and what it does not do.
 - An empty page has a sentence only when its buttons do not already say what to do.
 - A note next to a control adds a fact the label lacks: a limit, a loss, or data sent to another company.
+- A gesture is a faster way to a setting that also has a control, because TalkBack users cannot drag on the preview.

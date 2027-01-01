@@ -452,7 +452,17 @@ public final class Main {
         until("the full-screen preview", () -> find("Close the full-screen preview") != null);
         until("the sharper drawing", () -> wide(view.pictures.get("preview")) == 887);
         check("a tap shows the preview full screen", find("Export") == null);
-        view.tap(find("Close the full-screen preview"));
+        byte[] plain = view.pictures.get("preview");
+        Node whole = find("Close the full-screen preview");
+        view.pinch(whole.w / 2, 150, 1.5f);
+        until("a quick drawing during the pinch", () -> wide(view.pictures.get("preview")) == 450);
+        until("the sharp drawing after the pinch", () -> wide(view.pictures.get("preview")) == 887);
+        check("a pinch on the image zooms it", difference(cells(plain, 60), cells(view.pictures.get("preview"), 60)) > 1);
+        check("full screen offers Undo after a gesture", find("Undo") != null);
+        press("Undo");
+        until("the drawing from before the pinch", () -> java.util.Arrays.equals(plain, view.pictures.get("preview")));
+        check("Undo takes the pinch back", true);
+        press("Close the full-screen preview");
         until("the editor", () -> find("Export") != null);
         until("the smaller drawing", () -> wide(view.pictures.get("preview")) == 450);
         check("the next tap returns to the editor", find("Close the full-screen preview") == null);

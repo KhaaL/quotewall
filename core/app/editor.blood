@@ -252,12 +252,13 @@ pub fn App.preview(mut a: App) {
     if a.editor.comp.wallpaper.is_none() && a.editor.comp.backdrop.kind == "image" { a.editor.comp.backdrop.kind = "gradient" }
     let spec = std.json.encode(a.editor.comp)
     let src = a.source(1280)
-    let key = "$spec${src.offline}${a.editor.full}"
+    let sharp = a.editor.full && !a.editor.moving
+    let key = "$spec${src.offline}$sharp"
     if key == a.editor.last { return }
     a.editor.last = key
     a.editor.seq += 1
     let s = a.editor.comp.style.clone()
-    let k = if a.editor.full {
+    let k = if sharp {
         std.num.min<f64>((FULL_PREVIEW_AREA / (s.width.to_f64() * s.height.to_f64())).sqrt(), 1.0)
     } else {
         PREVIEW_SIDE.to_f64() / std.num.max(s.width, s.height).to_f64()

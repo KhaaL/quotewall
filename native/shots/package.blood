@@ -1,7 +1,7 @@
 /// Draws screens of the native app into PNG files on a computer. A development tool.
 Package {
     name: "qw.shots"
-    version: "0.20.0"
+    version: "0.21.0"
     src: "."
     entry: "qw.shots.main"
     deps: [Dep { name: "qw" }, Dep { name: "qw.native" }, Dep { name: "image", source: .Blood }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }]

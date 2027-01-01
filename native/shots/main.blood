@@ -82,9 +82,13 @@ priv fn scene(mut m: qw.native.Native, name: str, w: f32, h: f32, dark: bool) ne
             feed(mut m, "tab", match name { "position" => "text", "adjust" => "image", _ => "export" })
             m.unfolded = [match name { "position" => "place", "adjust" => "adjust", _ => "size" }]
         },
-        "full" => {
+        "full" | "chosen" | "undo" => {
             feed(mut m, "compose", ids[0])
-            feed(mut m, "preview_open")
+            feed(mut m, "quote_use", m.app.data.book.quotes[0].id.clone())
+            if name != "undo" { feed(mut m, "preview_open") }
+            m.app.editor.report = qw.Report { bx: 0.15, by: 0.42, bw: 0.7, bh: 0.16, ax: 0.037, ay: 0.017, aw: 0.926, ah: 0.966 }
+            if name == "chosen" { feed(mut m, "toast_close") }
+            m.chosen = name == "chosen"
         },
         "menu" => { m.menu = .List { title: "Shape", act: "orient", id: "", cur: "portrait", items: [qw.native.Choice { value: "any", label: "Any shape" }, qw.native.Choice { value: "portrait", label: "Portrait" }] } },
         "schema" => feed(mut m, "schema"),

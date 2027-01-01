@@ -49,7 +49,8 @@ fn Native.page(m: Native, mut v: ui.View<Msg>) {
         if m.full() { m.full_preview(mut v) }
         if m.app.dialog != .None { m.dialog(mut v, "sheet") }
         if !(m.menu is .None) { m.menu_sheet(mut v) }
-        m.toast(mut v)
+        // The full-screen preview is modal and covers this layer, so it shows the message itself.
+        if !m.full() { m.toast(mut v) }
     }
 }
 
@@ -163,7 +164,7 @@ priv fn Native.color_menu(m: Native, mut v: ui.View<Msg>, id: str) {
                     bg: .Some(rgb(qw.parse_color(SWATCHES[i]) ?? 0)), hover_bg: .Some(rgb(qw.parse_color(SWATCHES[i]) ?? 0)), radius: 10.0,
                     border: .Some(rgb(if on { m.look.accent } else { m.look.edge })), border_w: if on { 4.0 } else { 1.0 }, font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero(),
                 })
-                v.button_box(SWATCHES[i], "Color ${SWATCHES[i]}", .Fixed { pt: side }, .Fixed { pt: 44.0 }, st, act("style", id, SWATCHES[i]))
+                v.button_box(SWATCHES[i], "Color ${SWATCHES[i]}", .Fixed { pt: side }, .Fixed { pt: 44.0 }, st, act("color", id, SWATCHES[i]))
             }
         }
     }
@@ -185,13 +186,13 @@ fn hex(c: u32) -> str {
     out
 }
 
-priv fn Native.toast(m: Native, mut v: ui.View<Msg>) {
+fn Native.toast(m: Native, mut v: ui.View<Msg>) {
     let text = m.app.toast
     if text.is_empty() { return }
     let l = m.look
     // In Create the message stands above "Set as wallpaper".
     let bar: f32 = if m.app.screen == "create" && m.app.dialog == .None { m.touch() + 12.0 } else { 0.0 }
-    let bottom = m.edges.bottom + (if m.typing() { 12.0 } else { 74.0 + bar })
+    let bottom = m.edges.bottom + (if m.full() { m.touch() + 44.0 } else if m.typing() { 12.0 } else { 74.0 + bar })
     // An `overlay` style here would take every touch on the page.
     v.col("toasts", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom } }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(rgb(l.ink)), radius: RADIUS, blocks_input: true, pad: ui.Insets { left: 16.0, top: 6.0, right: 4.0, bottom: 6.0 } })

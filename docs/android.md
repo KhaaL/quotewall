@@ -1,6 +1,6 @@
 # Android app
 
-| | Version 0.20.0 |
+| | Version 0.21.0 |
 | --- | --- |
 | Interface | Blood packages `ui` and `ui.android`, drawn with Vulkan |
 | Build script | `tools/native.mjs` |
@@ -82,12 +82,12 @@ Class libraries, the dex converter and the fonts are downloaded and checked by h
 
 ## State of testing
 
-- `node tests/native/run.mjs` loads the Blood code, `bridge.c`, `Engine`, `Store`, `Net` and `Studio` into a desktop Java VM. It adds a source, composes, sets a wallpaper and restarts. It exports JPEG, PNG and WebP and compares each with the preview. It reads a folder and adds web addresses. All 68 checks pass.
+- `node tests/native/run.mjs` loads the Blood code, `bridge.c`, `Engine`, `Store`, `Net` and `Studio` into a desktop Java VM. It adds a source, composes, sets a wallpaper and restarts. It exports JPEG, PNG and WebP and compares each with the preview. It reads a folder and adds web addresses. It pinches the full-screen preview and takes that back. All 71 checks pass.
 - That test uses stand-ins for `BloodView`, `Glyphs`, `MainActivity`, `Folder` and `Output`.
 - `blood test qw.native` lays out all screens at three sizes and tests touch, Back and the picture budget.
 - `blood build qw.shots.main` makes a program that renders the screens to PNG on Linux.
 - No automatic test covers `BloodView`, Vulkan drawing, `Glyphs`, `MainActivity`, `Folder` and `Output`. They run only on a phone.
-- The Release workflow builds, signs and publishes a version as an F-Droid repo on GitHub Pages. It is not in use yet.
+- The Release workflow builds, signs and publishes a version as an F-Droid repo on GitHub Pages.
 - GitHub builds the app with the official NDK, version 30, and a throwaway key. The APKs for phones so far used the sysroot from `tools/android-sysroot.sh`. The APK built with the official NDK was not run on a phone.
 
 ## Check on a phone
@@ -95,7 +95,7 @@ Class libraries, the dex converter and the fonts are downloaded and checked by h
 1. Install, open, and see that the bars do not cover the page. A black or empty window points to Vulkan.
 2. Add an image, a folder and two web addresses. Scroll Images, open a picture, and use the back gesture. Add a photo to a folder inside the folder and restart the app.
 3. Write a quote with the keyboard, including a suggestion and an emoji.
-4. Make a wallpaper, drag the quote upward and let it snap to the middle, tap the preview to fill the screen, tap again, and set the lock screen, then the home screen.
+4. Make a wallpaper, drag the quote upward and let it snap to the middle, tap the preview to fill the screen, and drag and pinch the quote and the image there. Tap the quote, pull a side handle, change the font, and press Undo. Tap beside the quote twice, and set the lock screen, then the home screen.
 5. Export and share. Find the file in the gallery.
 6. Search Wikiquote and open a result. Draw a random quote from Classics in airplane mode. Then add `examples/quotes.json` and a Mastodon account as quote sources.
 7. Import `examples/quotes.csv`, save a backup, and restore it.

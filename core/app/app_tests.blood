@@ -427,11 +427,11 @@ test "saved wallpapers are a part of Images, and a second tap on Images leaves t
 }
 
 test "random events never crash the app or break its invariants" {
-    let acts: [str; 40] = [
+    let acts: [str; 47] = [
         "go", "favorite", "compose", "random_both", "random_quote", "random_wallpaper", "lock", "style", "size",
         "confirm", "close", "quote_save", "quote_delete", "quote_favorite",
         "coll_save", "coll_delete", "soft_note", "drop_all", "drop_copy", "download", "find", "web_add",
-        "orient", "repo_remove", "export", "net", "place", "drag", "reset", "recent", "source", "export_quotes", "backup", "set", "gradient", "gradient_use",
+        "orient", "repo_remove", "export", "net", "place", "drag", "drag_end", "pan", "pinch", "widen", "undo", "settled", "color", "reset", "recent", "source", "export_quotes", "backup", "set", "gradient", "gradient_use",
         "keep", "saved", "saved_open", "saved_delete",
     ]
     let ids: [str; 14] = ["", "images", "create", "quotes", "repo-list:1", "repo-list:2", "q1", "text.size", "x", "quote", "image", "bottom", "0", "size"]

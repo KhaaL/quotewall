@@ -49,10 +49,17 @@ A missing or damaged file leaves the source out, and everything else works.
 3. JPEG files decode at a reduced scale when the output needs fewer pixels.
 4. Blood crops, adjusts, blurs and shades the image. Sizes are thousandths of the shorter side.
 5. Blood wraps the text. Android's `Canvas` returns coverage masks, and Blood blends them with color, outline, shadow and box.
-6. The preview returns pixels, 1000 on its longer side. The full-screen preview gets 1.75 million, because the image store of `ui` has room for 7 MB. The export encodes JPEG, PNG or WebP in Blood.
+6. The preview returns pixels, 1000 on its longer side. The full-screen preview gets 1.75 million, because the image store of `ui` has room for 7 MB. During a gesture it has 1000 on its longer side too. The export encodes JPEG, PNG or WebP in Blood.
 
 Preview and export call the same `render` function with different sizes.
 Exports and downloads run one at a time on one thread. Previews have another, and only the newest waiting request is drawn.
+
+## Gestures and Undo
+
+1. `native/ui` decides at the first touch what the finger holds: the quote, a handle or the image. It sends `drag`, `widen` or `pan` with fractions of the output, then `drag_end`.
+2. Two fingers arrive as `EV_PINCH` and become `pinch`. Android reports no end of a pinch. A 250 ms timer finds it and asks for the sharp preview.
+3. `App.send` compares the composition before and after each event. `note_step` keeps the older one when they differ. Events of one drag, pinch or slide share a step.
+4. The steps stay in memory and are never stored.
 
 ## Folders
 

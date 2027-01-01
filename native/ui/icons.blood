@@ -66,6 +66,12 @@ fn shape(mut c: ui.canvas.Ctx, p: Pen, name: str, ink: ui.Color) {
             p.path(mut c, [6.0, 6.0, 18.0, 18.0])
             p.path(mut c, [18.0, 6.0, 6.0, 18.0])
         },
+        "undo" => {
+            p.path(mut c, [9.0, 5.0, 4.5, 9.5, 9.0, 14.0])
+            p.path(mut c, [4.5, 9.5, 14.5, 9.5])
+            p.arc(mut c, 14.5, 14.25, 4.75, -90.0, 90.0)
+            p.path(mut c, [14.5, 19.0, 9.0, 19.0])
+        },
         "down" => p.path(mut c, [6.0, 9.0, 12.0, 15.0, 18.0, 9.0]),
         "right" => p.path(mut c, [9.0, 6.0, 15.0, 12.0, 9.0, 18.0]),
         "check" => p.path(mut c, [5.0, 12.5, 10.0, 17.5, 19.0, 7.0]),

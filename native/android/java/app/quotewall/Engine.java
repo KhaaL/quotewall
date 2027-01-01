@@ -43,7 +43,7 @@ import org.bloodlang.ui.BloodView;
 
 /** Carries out the commands of the Blood core (`Cmd` in core/app/state.blood, `Want` in native/ui/model.blood). */
 final class Engine {
-    static final String VERSION = "0.20.0";
+    static final String VERSION = "0.21.0";
     // Codes shared with native/android/main.blood.
     private static final int POST_EVENT = 1;
     private static final int POST_PICTURE = 2;
