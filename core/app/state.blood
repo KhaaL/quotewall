@@ -89,6 +89,8 @@ pub enum Dialog {
     Licenses {}
     Exported { bytes: u64, name: str, credit: bool }
     SetWallpaper {}
+    /// Saving and sharing the image, with its format and size.
+    Export { error: str }
 }
 
 pub struct ImagesView {
@@ -133,8 +135,6 @@ pub struct Editor {
     pub tab: str = "text"
     /// The preview covers the whole screen and is drawn with more pixels.
     pub full: bool = false
-    pub lock_wallpaper: bool = false
-    pub lock_quote: bool = false
     pub report: Report = Report {}
     pub pull: Option<Pull> = .None
     /// The lines the dragged text has snapped to, as fractions of the output.
@@ -192,8 +192,6 @@ pub const MAX_RECENTS: u64 = 12
 @derive(std.Json)
 struct EditorDoc {
     comp: Composition = Composition {}
-    lock_wallpaper: bool = false
-    lock_quote: bool = false
 }
 
 pub fn App.say(mut a: App, text: str) {
@@ -211,7 +209,7 @@ pub fn App.save(mut a: App, key: str) {
         "repos" => std.json.encode(a.stored_repos()),
         "saved" => std.json.encode(a.data.saved),
         "recents" => std.json.encode(a.recents),
-        _ => std.json.encode(EditorDoc { comp: a.editor.comp.clone(), lock_wallpaper: a.editor.lock_wallpaper, lock_quote: a.editor.lock_quote }),
+        _ => std.json.encode(EditorDoc { comp: a.editor.comp.clone() }),
     }
     // Only the newest value of a key matters within one event.
     a.cmds.retain { c => match c { .Save { key: k, .. } => k != key, _ => true } }
@@ -266,8 +264,6 @@ pub fn App.boot(mut a: App, e: Event) {
     a.editor.comp = ed.comp.clone()
     a.editor.comp.style = ed.comp.style.normalized(a.settings.max_megapixels)
     a.editor.comp.backdrop = ed.comp.backdrop.normalized()
-    a.editor.lock_wallpaper = ed.lock_wallpaper
-    a.editor.lock_quote = ed.lock_quote
     // A download cut off by closing the app starts over.
     for f in mut a.data.library.items { if f.copy == .Downloading { f.copy = .Pending } }
     a.loaded = true

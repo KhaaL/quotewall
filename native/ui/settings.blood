@@ -46,7 +46,7 @@ fn Native.settings_page(m: Native, mut v: ui.View<Msg>) {
     m.button(mut v, "licenses", "Open-source licenses", .Plain, .Hug, act("licenses"))
 }
 
-pub const VERSION: str = "0.21.0"
+pub const VERSION: str = "0.22.0"
 
 priv fn Native.source(m: Native, mut v: ui.View<Msg>, r: qw.Repo) {
     let n = r.wallpapers.len() + r.quotes.len()
@@ -164,6 +164,7 @@ fn Native.dialog(m: Native, mut v: ui.View<Msg>, key: str) {
                 m.button(mut v, "done", "Done", .Primary, .Fill, act("close"))
             }
         },
+        .Export { error } => m.export_sheet(mut v, key, error),
         .SetWallpaper {} => {
             m.sheet(mut v, key, "Set as wallpaper", move shut) { mut v =>
                 let st = a.editor.comp.style

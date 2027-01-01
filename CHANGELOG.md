@@ -2,6 +2,16 @@
 
 Versions before 0.20.0 were private. Their code is not in this repository.
 
+## 0.22.0, 2027-01-01
+
+- Create has three tabs: Content, Text and Image. The button with an arrow beside "Set as wallpaper" opens Export, with file name, format, size, "Share" and "Save to Pictures".
+- Text opens with font, color and "Adjust colors for readability". Weight, italic, opacity and spacing are under "Weight and spacing".
+- "Exact values" in Text holds the sliders for size, width and position. In Image it holds zoom and position. Fingers on the full-screen preview do the same.
+- "Adjust" in Image now includes the settings of "Overlay". "Darken or lighten" is in view above it.
+- The locks are gone. The dice beside the wallpaper and the quote change one and keep the other. "Random both" changes both, also where a lock was set before.
+- A typed file name is kept when Export closes. Before, setting a wallpaper from another tab reset it.
+- On a narrow screen the main button says "Set wallpaper".
+
 ## 0.21.0, 2027-01-01
 
 - The full-screen preview takes gestures. A drag moves the quote or the image, whichever it starts on. Two fingers change the text size or the image zoom.

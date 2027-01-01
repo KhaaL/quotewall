@@ -77,10 +77,15 @@ priv fn scene(mut m: qw.native.Native, name: str, w: f32, h: f32, dark: bool) ne
             m.app.editor.guide_y = .Some(0.5)
             m.dragging = true
         },
-        "position" | "export-size" | "adjust" => {
+        "export" | "export-size" => {
             feed(mut m, "compose", ids[0])
-            feed(mut m, "tab", match name { "position" => "text", "adjust" => "image", _ => "export" })
-            m.unfolded = [match name { "position" => "place", "adjust" => "adjust", _ => "size" }]
+            feed(mut m, "export_open")
+            if name == "export-size" { m.unfolded = ["size"] }
+        },
+        "position" | "adjust" | "exact" => {
+            feed(mut m, "compose", ids[0])
+            feed(mut m, "tab", if name == "adjust" { "image" } else { "text" })
+            m.unfolded = [if name == "position" { "place" } else { name.clone() }]
         },
         "full" | "chosen" | "undo" => {
             feed(mut m, "compose", ids[0])

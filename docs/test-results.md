@@ -6,7 +6,7 @@ Run on 2027-01-01 on Linux x86-64 with Blood 0.0.25, Node.js 22 and Java 21.
 | --- | --- |
 | `blood check` | ok |
 | `blood lint` | 0 findings. Four rules are switched off in `blood-lint.json` |
-| `blood test qw`, `blood test qw.native` | 176 and 33 passed, 0 failed. The first number includes the second |
+| `blood test qw`, `blood test qw.native` | 178 and 34 passed, 0 failed. The first number includes the second |
 | `node tests/native/run.mjs` | 71 of 71 checks passed |
 
 The lint rules switched off are `swappable_str_params`, `silent_catch`, `silent_try_discard` and `conditional_assert`.

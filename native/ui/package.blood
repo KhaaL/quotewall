@@ -3,7 +3,7 @@
 /// commands and `Want` values that `native/android` carries out.
 Package {
     name: "qw.native"
-    version: "0.21.0"
+    version: "0.22.0"
     src: "."
     deps: [
         Dep { name: "qw" }

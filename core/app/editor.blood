@@ -68,7 +68,6 @@ pub fn App.quote_pool(a: App) -> Vec<Quote> {
 
 /// Draws another wallpaper. Never touches the quote or the style's typography.
 pub fn App.random_wallpaper(mut a: App) -> bool {
-    if a.editor.lock_wallpaper { return false }
     let pool = a.wallpaper_pool()
     let last: Option<u64> = .None
     if a.editor.comp.wallpaper is .Some(cur) { last = pool.find_index({ w => w.id == cur.id }) }
@@ -82,7 +81,6 @@ pub fn App.random_wallpaper(mut a: App) -> bool {
 
 /// Draws another quote. Never touches the wallpaper.
 pub fn App.random_quote(mut a: App) -> bool {
-    if a.editor.lock_quote { return false }
     let pool = a.quote_pool()
     let cur = a.editor.comp.quote_id.clone()
     let last = pool.find_index({ q => q.id == cur })
@@ -173,9 +171,12 @@ pub fn set_style(mut c: Composition, key: str, value: str) -> bool {
 
 pub fn App.set_size(mut a: App, w: u32, h: u32) -> bool {
     if !dimensions_ok(w, h, a.settings.max_megapixels) {
-        a.say("Sizes must be 64 to 8192 pixels per side and at most ${a.settings.max_megapixels} megapixels.")
+        let why: str = "Sizes must be 64 to 8192 pixels per side and at most ${a.settings.max_megapixels} megapixels."
+        // A sheet covers the message at the bottom of the screen.
+        if a.dialog is .Export { .. } { a.dialog = .Export { error: why } } else { a.say(why) }
         return false
     }
+    if a.dialog is .Export { .. } { a.dialog = .Export { error: "" } }
     a.editor.comp.style.width = w
     a.editor.comp.style.height = h
     a.save("editor")

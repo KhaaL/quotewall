@@ -94,11 +94,10 @@ fn shape(mut c: ui.canvas.Ctx, p: Pen, name: str, ink: ui.Color) {
             p.path(mut c, [10.0, 11.0, 10.0, 16.0])
             p.path(mut c, [14.0, 11.0, 14.0, 16.0])
         },
-        "lock" | "unlock" => {
-            p.rect(mut c, 5.0, 11.0, 14.0, 9.0, 2.0)
-            p.path(mut c, [8.0, 11.0, 8.0, 8.0])
-            p.arc(mut c, 12.0, 8.0, 4.0, 180.0, if name == "lock" { 360.0 } else { 337.0 })
-            if name == "lock" { p.path(mut c, [16.0, 8.0, 16.0, 11.0]) }
+        "export" => {
+            p.path(mut c, [12.0, 15.0, 12.0, 4.0])
+            p.path(mut c, [7.5, 8.5, 12.0, 4.0, 16.5, 8.5])
+            p.path(mut c, [8.0, 11.5, 5.0, 11.5, 5.0, 20.0, 19.0, 20.0, 19.0, 11.5, 16.0, 11.5])
         },
         "dice" => {
             p.rect(mut c, 4.0, 4.0, 16.0, 16.0, 3.0)

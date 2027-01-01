@@ -153,8 +153,7 @@ pub fn event(act: str, id: str = "", value: str = "") -> qw.Event {
 fn Native.take(mut m: Native, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Act { act, id, value } => {
-            // The file name is read when it is needed.
-            if act == "export" || act == "set_wallpaper" { m.queue.push(event("filename", "", m.text("filename"))) }
+            if act == "export" || act == "close" { m.keep_filename() }
             if act == "licenses_text" { m.wants.push(.Licenses {}) } else { m.queue.push(event(act, id, value)) }
         },
         .Submit { act, id, value } => {
@@ -209,6 +208,11 @@ fn Native.take(mut m: Native, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 priv fn Native.show_full(mut m: Native, mut cmds: ui.Cmds<Msg>) {
     m.queue.push(event("preview_open"))
     cmds.focus(ui.Id.none())
+}
+
+/// Hands the typed file name to the core before its field goes away.
+priv fn Native.keep_filename(mut m: Native) {
+    for f in m.fields { if f.name == "filename" { m.queue.push(event("filename", "", f.edit.value)) } }
 }
 
 /// A tap opens the full-screen preview. There, one on the quote shows its tools, and one beside it hides them or
@@ -280,6 +284,7 @@ pub fn Native.back(mut m: Native) {
     if !(m.menu is .None) {
         m.menu = .None
     } else if m.app.dialog != .None {
+        m.keep_filename()
         m.queue.push(event("close"))
     } else if m.full() {
         m.queue.push(event("preview_close"))
@@ -361,20 +366,20 @@ priv fn Native.needs(m: Native) -> Vec<Need> {
             return [Need { name: "url", stamp: "repo", value: url.clone(), hint: if kind == .Quotes { "@name@server or https://" } else { "https://" }, board: .Link }, Need { name: "name", stamp: "repo" }]
         },
         .AddImages { urls, .. } => { return [Need { name: "urls", stamp: "urls", value: urls.clone(), hint: "https://", board: .Message, big: true }] },
+        .Export { .. } => {
+            let st = a.editor.comp.style
+            return [
+                Need { name: "filename", stamp: "file", value: a.editor.filename.clone(), board: .Plain },
+                Need { name: "w", stamp: "${st.width}", value: "${st.width}", board: .Number },
+                Need { name: "h", stamp: "${st.height}", value: "${st.height}", board: .Number, go: "size_custom" },
+            ]
+        },
         .PickQuote { text } => { return [Need { name: "pick", value: text.clone(), live: "pick_find", hint: "Search quotes" }] },
         _ => {},
     }
     match a.screen {
         "quotes" => if a.quotes.scope == "wikiquote" && a.wiki.page.is_empty() { out.push(Need { name: "wiki", stamp: "wiki", value: a.wiki.query.clone(), go: "wiki_find", hint: "Person, topic or work" }) } else { out.push(Need { name: "quotes", value: a.quotes.text.clone(), live: "quote_find", hint: "Search quotes" }) },
-        "create" => {
-            let st = a.editor.comp.style
-            if a.editor.tab == "export" {
-                out.push(Need { name: "filename", stamp: "file", value: a.editor.filename.clone(), board: .Plain })
-                out.push(Need { name: "w", stamp: "${st.width}", value: "${st.width}", board: .Number })
-                out.push(Need { name: "h", stamp: "${st.height}", value: "${st.height}", board: .Number, go: "size_custom" })
-            }
-        },
-        "settings" => {},
+        "create" | "settings" => {},
         _ => { out.push(Need { name: "query", value: a.images.query.clone(), live: "find", hint: "Search images" }) },
     }
     out

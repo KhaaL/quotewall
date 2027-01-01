@@ -2,7 +2,7 @@
 /// Android host files, copied unchanged into `android/`, `mac/` and the `ui_*.h` files.
 Package {
     name: "qw.android"
-    version: "0.21.0"
+    version: "0.22.0"
     src: "."
     entry: "qw.android.main"
     deps: [

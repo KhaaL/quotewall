@@ -1,6 +1,6 @@
 # Android app
 
-| | Version 0.21.0 |
+| | Version 0.22.0 |
 | --- | --- |
 | Interface | Blood packages `ui` and `ui.android`, drawn with Vulkan |
 | Build script | `tools/native.mjs` |
@@ -48,8 +48,8 @@ Rules, texts, layout, drawing and image work are in Blood.
 
 ## Behavior
 
-- Export, Set as wallpaper offers the home screen, the lock screen or both.
-- The system crops or scales an image that has another shape than the screen. Pick "This device" as the size to avoid that.
+- "Set as wallpaper" offers the home screen, the lock screen or both.
+- The system crops or scales an image that has another shape than the screen. Pick "This screen" under Export, Size to avoid that.
 - Images are saved in `Pictures/QuoteWall`, other files in `Download/QuoteWall`.
 - Sharing saves the image first. The credit goes along as text.
 - Removing the app deletes quotes, favorites and saved wallpapers. System backup is off, because it would copy private quotes to a cloud account. Use the backup file in Settings.
@@ -96,7 +96,7 @@ Class libraries, the dex converter and the fonts are downloaded and checked by h
 2. Add an image, a folder and two web addresses. Scroll Images, open a picture, and use the back gesture. Add a photo to a folder inside the folder and restart the app.
 3. Write a quote with the keyboard, including a suggestion and an emoji.
 4. Make a wallpaper, drag the quote upward and let it snap to the middle, tap the preview to fill the screen, and drag and pinch the quote and the image there. Tap the quote, pull a side handle, change the font, and press Undo. Tap beside the quote twice, and set the lock screen, then the home screen.
-5. Export and share. Find the file in the gallery.
+5. Open Export, change the format and the size, then save and share. Find the file in the gallery.
 6. Search Wikiquote and open a result. Draw a random quote from Classics in airplane mode. Then add `examples/quotes.json` and a Mastodon account as quote sources.
 7. Import `examples/quotes.csv`, save a backup, and restore it.
 8. Rotate, switch to the dark theme, and leave the app for a minute.

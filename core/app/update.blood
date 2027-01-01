@@ -466,10 +466,6 @@ priv fn App.on_editor(mut a: App, e: Event) -> bool needs { Clock } {
             let _ = a.random_wallpaper()
             let _ = a.random_quote()
         },
-        "lock" => {
-            if e.id == "quote" { a.editor.lock_quote = !a.editor.lock_quote } else { a.editor.lock_wallpaper = !a.editor.lock_wallpaper }
-            a.save("editor")
-        },
         "random_source" => {
             if e.id == "quote" { a.settings.random_quote = e.value.clone() } else { a.settings.random_wallpaper = e.value.clone() }
             a.save("settings")
@@ -556,6 +552,7 @@ priv fn App.on_editor(mut a: App, e: Event) -> bool needs { Clock } {
             a.save("settings")
         },
         "set_wallpaper" => { if !a.host.targets.is_empty() { a.dialog = .SetWallpaper {} } },
+        "export_open" => { a.dialog = .Export { error: "" } },
         "export" => { a.export(e.value) },
         _ => { return false },
     }

@@ -7,7 +7,7 @@ Every element shows state, shows order, or offers an action. Anything else is re
 - A setting appears in one place. Create holds what belongs to a wallpaper, and Settings holds the rest.
 - "Set as wallpaper" stays in reach on every tab of Create.
 - A label appears for an unusual state, such as "Download failed". Normal states have none.
-- Controls that most wallpapers leave unchanged are folded under a heading.
+- Controls that most wallpapers leave unchanged are folded under a heading. What fingers can set on the preview is under "Exact values".
 - Only running work is animated.
 - Headings stand alone, without small labels or numbers above them.
 - Colors are neutral, with one green accent and one red for errors. Controls and pages have no gradients. The ready-made gradients in Create are content.

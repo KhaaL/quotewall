@@ -1,12 +1,13 @@
 # Roadmap
 
 The Android app exists, see [android](android.md). The web version ended with 0.8.0.
-The Linux application is not started. `native/ui` already renders on Linux without a window.
+Work goes into the Android app only. A Linux application is paused and not started. `native/ui` already renders on Linux without a window.
 
-## Order
+## Next
 
-1. Complete the phone checks in [android](android.md).
-2. Linux desktop application with `native/ui`.
+Complete the phone checks in [android](android.md).
+
+## If Linux is taken up again
 
 The core compiles without changes. Each native host must answer the commands in `core/app/state.blood`.
 `native/ui` supplies the screens and is laid out for phones and tablets.

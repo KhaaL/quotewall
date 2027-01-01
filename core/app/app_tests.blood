@@ -125,19 +125,33 @@ test "a random wallpaper never changes the quote or style, and the reverse" {
     }
 }
 
-test "locks hold, also against Random both" {
+test "an editor stored with the locks of earlier versions opens, and Random both changes both" {
     let h = stocked_host()
-    for i in 1..4u64 { let _ = h.act("favorite", "repo-list:$i") }
     let _ = h.act("random_both")
-    let _ = h.act("lock", "quote")
-    let before = h.app.editor.comp.clone()
+    let old = h.app.editor.comp.clone()
+    let doc = h.doc("editor")
+    assert doc.ends_with("}") && !doc.contains("lock_quote")
+    h.docs.retain { d => d.k != "editor" }
+    h.docs.push(Pair { k: "editor", v: "${doc[..doc.len() - 1]},\"lock_wallpaper\":true,\"lock_quote\":true}" })
+    h.app = provide { Entropy.Fixed } { App.new() }
+    h.boot()
+    assert h.app.editor.comp == old && h.app.toast.is_empty()
     let _ = h.act("random_both")
-    assert h.app.editor.comp.quote_id == before.quote_id
-    assert h.app.editor.comp.wallpaper != before.wallpaper
-    let _ = h.act("lock", "wallpaper")
-    let held = h.app.editor.comp.clone()
-    let _ = h.act("random_both")
-    assert h.app.editor.comp == held
+    assert h.app.editor.comp.quote_id != old.quote_id && h.app.editor.comp.wallpaper != old.wallpaper
+}
+
+test "the export sheet says why a size is refused, and closes when the export starts" {
+    let h = stocked_host()
+    let _ = h.act("compose", "repo-list:1")
+    let _ = h.act("export_open")
+    let _ = h.act("toast_close")
+    let _ = h.submit("size_custom", "", [Pair { k: "w", v: "10" }, Pair { k: "h", v: "10" }])
+    let .Export { error } = h.app.dialog else { assert false; return }
+    assert error.contains("64 to 8192") && h.app.toast.is_empty()
+    let _ = h.act("size", "", "1000x2000")
+    assert h.app.dialog is .Export { error: after, .. } && after.is_empty() && h.app.editor.comp.style.width == 1000
+    let _ = h.act("export")
+    assert !(h.app.dialog is .Export { .. })
 }
 
 test "random quotes honor the filter, and random offline images the device" {
@@ -241,7 +255,7 @@ test "unchanged compositions are not drawn again" {
     let _ = h.act("go", "create")
     let n = renders(h)
     let _ = h.act("tab", "image")
-    let _ = h.act("tab", "export")
+    let _ = h.act("export_open")
     assert renders(h) == n
     let _ = h.act("style", "blur", "10")
     assert renders(h) == n + 1
@@ -428,7 +442,7 @@ test "saved wallpapers are a part of Images, and a second tap on Images leaves t
 
 test "random events never crash the app or break its invariants" {
     let acts: [str; 47] = [
-        "go", "favorite", "compose", "random_both", "random_quote", "random_wallpaper", "lock", "style", "size",
+        "go", "favorite", "compose", "random_both", "random_quote", "random_wallpaper", "export_open", "style", "size",
         "confirm", "close", "quote_save", "quote_delete", "quote_favorite",
         "coll_save", "coll_delete", "soft_note", "drop_all", "drop_copy", "download", "find", "web_add",
         "orient", "repo_remove", "export", "net", "place", "drag", "drag_end", "pan", "pinch", "widen", "undo", "settled", "color", "reset", "recent", "source", "export_quotes", "backup", "set", "gradient", "gradient_use",

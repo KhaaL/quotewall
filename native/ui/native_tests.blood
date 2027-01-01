@@ -66,13 +66,13 @@ test "every screen, tab and dialog draws at phone, small and tablet size" {
             assert d.scene.rect_of(ui.key("root").child("frame").child("places").child(place.0)).is_some()
         }
         feed(mut d.m, "go", "create")
-        for t in ["pick", "text", "image", "export"] {
+        for t in ["pick", "text", "image"] {
             feed(mut d.m, "tab", t)
             d.draw()
             let .Some(r) = d.scene.rect_of(grab_id()) else { assert false; return }
             assert r.w > 60.0 && r.x >= 0.0 && r.x + r.w <= size.w + 0.5
         }
-        for act in ["pick_wallpaper", "pick_quote", "quote_new", "images_new", "licenses"] {
+        for act in ["pick_wallpaper", "pick_quote", "quote_new", "images_new", "licenses", "export_open"] {
             feed(mut d.m, act)
             assert d.m.app.dialog != .None
             d.draw()
@@ -398,12 +398,14 @@ test "the wallpaper button is on screen on every tab, except above the keyboard"
         feed(mut m, "compose", m.app.images.items[0].id.clone())
         let d = desk(move m)
         let tools = ui.key("root").child("frame").child("studio").child("tools")
-        for t in ["pick", "text", "image", "export"] {
+        for t in ["pick", "text", "image"] {
             feed(mut d.m, "tab", t)
             d.draw()
             let .Some(r) = d.scene.rect_of(tools.child("finish").child("pair").child("go")) else { assert false; return }
             let .Some(p) = d.scene.rect_of(tools.child("panel")) else { assert false; return }
-            assert r.y + r.h <= size.h - 54.0 && r.w > 180.0 && p.h > 90.0 && p.y + p.h <= r.y + 0.5
+            assert r.y + r.h <= size.h - 54.0 && r.w > 140.0 && p.h > 90.0 && p.y + p.h <= r.y + 0.5
+            let .Some(x) = d.scene.rect_of(tools.child("finish").child("pair").child("more").child("export")) else { assert false; return }
+            assert x.x >= r.x + r.w && x.x + x.w <= size.w && x.w >= 44.0 && x.h >= 44.0
             d.m.app.toast = "A message"
             d.draw()
             let .Some(n) = d.scene.rect_of(ui.key("root").child("toasts").child("toast")) else { assert false; return }
@@ -419,6 +421,7 @@ test "the text settings offer only what the font has" {
     let m = ready(1)
     feed(mut m, "compose", m.app.images.items[0].id.clone())
     feed(mut m, "tab", "text")
+    m.unfolded = ["letters"]
     let d = desk(move m)
     let body = ui.key("root").child("frame").child("studio").child("tools").child("panel").child("body")
     let seen: Vec<bool> = []
@@ -426,7 +429,7 @@ test "the text settings offer only what the font has" {
         feed(mut d.m, "style", "text.family", f)
         d.draw()
         seen.push(d.scene.rect_of(body.child("text.italic")).is_some())
-        seen.push(d.scene.rect_of(body.child("text.pair").child("weight")).is_some())
+        seen.push(d.scene.rect_of(body.child("text.weight")).is_some())
     }
     assert seen == [true, true, false, true, false, false]
     assert [c.label.clone() for c in weights(qw.font_family("Caveat"))] == ["Regular", "Medium", "Semibold", "Bold"]
@@ -520,7 +523,7 @@ test "a drag through the middle snaps there, and the line goes when the finger l
     assert !d.m.dragging && d.m.app.editor.guide_y.is_none() && d.m.app.editor.comp.style.y == 0.5
 }
 
-test "four tabs share one row, and position and size open under Text and Export" {
+test "three tabs share one row, and each holds its rare settings in folds" {
     for size in [ui.Size { w: 320.0, h: 568.0 }, ui.Size { w: 412.0, h: 892.0 }] {
         let m = ready(1)
         m.size = size
@@ -530,22 +533,57 @@ test "four tabs share one row, and position and size open under Text and Export"
         let body = tools.child("panel").child("body")
         let edge: f32 = 0.0
         let line: f32 = -1.0
-        for t in ["pick", "text", "image", "export"] {
+        for t in ["pick", "text", "image"] {
             let .Some(r) = d.scene.rect_of(tools.child("tabs").child("row").child(t)) else { assert false; return }
             assert r.x >= edge && (line < 0.0 || r.y == line) && r.w >= 44.0 && r.h >= 44.0
             edge = r.x + r.w
             line = r.y
         }
         assert edge <= size.w
-        for p in [("text", "place", "nine"), ("export", "size", "f-w")] {
+        for p in [
+            ("text", "place", "nine"), ("text", "exact", "text.size"), ("text", "exact", "max_width"), ("text", "letters", "line_height"),
+            ("image", "exact", "zoom"), ("image", "adjust", "brightness"), ("image", "adjust", "shade"),
+        ] {
             feed(mut d.m, "tab", p.0)
+            d.m.unfolded = []
             d.draw()
             assert d.scene.rect_of(body.child(p.2)).is_none()
             d.m.unfolded = [p.1.clone()]
             d.draw()
             assert d.scene.rect_of(body.child(p.2)).is_some()
         }
+        d.m.unfolded = []
+        for p in [("text", "text.family"), ("text", "color.text.color"), ("text", "auto_contrast"), ("image", "veil")] {
+            feed(mut d.m, "tab", p.0)
+            d.draw()
+            assert d.scene.rect_of(body.child(p.1)).is_some()
+        }
     }
+}
+
+test "the export sheet keeps the typed file name, also after Back" {
+    let m = ready(1)
+    feed(mut m, "compose", m.app.images.items[0].id.clone())
+    feed(mut m, "export_open")
+    let d = desk(move m)
+    let body = sheet_scroll().child("body")
+    assert d.scene.rect_of(body.child("f-filename")).is_some() && d.scene.rect_of(body.child("f-w")).is_none()
+    d.m.unfolded = ["size"]
+    d.draw()
+    assert d.scene.rect_of(body.child("f-w")).is_some()
+    d.m.refill("filename", "evening")
+    d.m.back()
+    provide { qw.Clock.Fixed } { d.m.run() }
+    assert d.m.app.dialog == .None && d.m.app.editor.filename == "evening"
+    feed(mut d.m, "set_wallpaper")
+    assert d.m.app.editor.filename == "evening"
+    feed(mut d.m, "export_open")
+    assert d.m.text("filename") == "evening"
+    d.m.refill("filename", "night")
+    d.draw()
+    let .Some(x) = d.scene.rect_of(ui.key("root").child("sheet").child("anchor").child("panel").child("title").child("close")) else { assert false; return }
+    d.tap(x.x + 22.0, x.y + 22.0)
+    assert d.m.app.dialog == .None && d.m.app.editor.filename == "night"
 }
 
 /// A full-screen preview of a quote that fills 0.5 by 0.2 of the screen, in its middle.

@@ -47,6 +47,6 @@ mkdirSync(join(work, 'assets/wallpapers'))
 for (const { url } of JSON.parse(readFileSync(join(root, 'examples/wallpapers.json'), 'utf8')).wallpapers) copyFileSync(join(root, 'examples', url), join(work, 'assets', url))
 run('blood', ['build', 'qw.android.main', '--emit', 'cdylib', '--target', 'android-arm64', '-o', join(work, 'so/lib/arm64-v8a/libapp.so')], { cwd: root })
 pack({
-  work, name: 'quotewall', version: '0.21.0', code: 30, manifest: 'native/android/AndroidManifest.xml', classpath: 'sdk', libs: join(work, 'so'),
+  work, name: 'quotewall', version: '0.22.0', code: 31, manifest: 'native/android/AndroidManifest.xml', classpath: 'sdk', libs: join(work, 'so'),
   java: ['native/android/java'],
 })

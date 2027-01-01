@@ -1,9 +1,7 @@
 /// The composition editor: a fixed preview above the tools.
 namespace qw.native
 
-const TABS: [(str, str); 4] = [
-    ("pick", "Content"), ("text", "Text"), ("image", "Image"), ("export", "Export"),
-]
+const TABS: [(str, str); 3] = [("pick", "Content"), ("text", "Text"), ("image", "Image")]
 
 /// The largest box for the preview.
 priv fn Native.stage(m: Native, side: bool) -> (f32, f32) {
@@ -243,12 +241,11 @@ priv fn Native.tools(m: Native, mut v: ui.View<Msg>, w: f32) {
                 match e.tab {
                     "text" => m.text_panel(mut v, w),
                     "image" => m.image_panel(mut v, w),
-                    "export" => m.export_panel(mut v, w),
                     _ => m.content_panel(mut v, w),
                 }
             }
         }
-        if !m.typing() { m.finish_bar(mut v) }
+        if !m.typing() { m.finish_bar(mut v, w) }
     }
 }
 
@@ -292,28 +289,26 @@ priv fn Native.set(m: Native, mut v: ui.View<Msg>, id: str, label: str, value: f
 
 priv fn Native.flag(m: Native, mut v: ui.View<Msg>, id: str, label: str, on: bool) { m.switch(mut v, id, label, on, act("style", id, "${!on}")) }
 
-priv fn Native.chooser(m: Native, mut v: ui.View<Msg>, kind: str, label: str, current: str, locked: bool) {
+priv fn Native.chooser(m: Native, mut v: ui.View<Msg>, kind: str, label: str, current: str) {
     v.row(kind, ui.Box { h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
         let l = m.look
         v.stack("current", ui.Box { w: .Fill, h: .Fixed { pt: m.sp(16.0) * 1.35 + m.sp(13.0) * 1.35 + 18.0 } }) { mut v =>
             v.col("face", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(rgb(l.surface)), border: .Some(rgb(l.edge)), border_w: 1.0, radius: RADIUS }) }) { mut v =>
                 v.decorative()
                 m.para(mut v, "label", label, 13.0, l.soft, ui.FACE_REGULAR)
-                let shown = clip(mut v, current, m.body_w() - 130.0, ui.Font.sized(m.sp(16.0), ui.FACE_REGULAR))
+                let shown = clip(mut v, current, m.body_w() - 84.0, ui.Font.sized(m.sp(16.0), ui.FACE_REGULAR))
                 m.body(mut v, "text", shown)
             }
             m.cover(mut v, "$label: $current", act("pick_$kind"))
         }
-        m.icon_button(mut v, "lock", if locked { "lock" } else { "unlock" }, if locked { "Unlock $kind" } else { "Lock $kind" }, locked, act("lock", kind))
-        if locked { v.spacer("off", .Fixed { pt: 44.0 }, .Fixed { pt: 44.0 }) } else { m.icon_button(mut v, "dice", "dice", "Random $kind", false, act("random_$kind")) }
+        m.icon_button(mut v, "dice", "dice", "Random $kind", false, act("random_$kind"))
     }
 }
 
 priv fn Native.content_panel(m: Native, mut v: ui.View<Msg>, w: f32) {
-    let e = m.app.editor
-    let c = e.comp
-    m.chooser(mut v, "wallpaper", "Wallpaper", if c.backdrop.kind == "image" { qw.title_of(c) } else { "No image" }, e.lock_wallpaper)
-    m.chooser(mut v, "quote", "Quote", if c.quote.is_empty() { "No quote" } else { c.quote.clone() }, e.lock_quote)
+    let c = m.app.editor.comp
+    m.chooser(mut v, "wallpaper", "Wallpaper", if c.backdrop.kind == "image" { qw.title_of(c) } else { "No image" })
+    m.chooser(mut v, "quote", "Quote", if c.quote.is_empty() { "No quote" } else { c.quote.clone() })
     let items: Vec<Item> = [item("Random both", .Plain, act("random_both"))]
     if m.app.data.book.find(c.quote_id).is_some() { items.push(item("Edit quote", .Plain, act("quote_edit", c.quote_id, "use"))) }
     m.buttons(mut v, "tools", w, items)
@@ -328,26 +323,32 @@ fn weights(f: qw.FontFamily) -> Vec<Choice> {
     [choice("${w.0}", w.1) for w in all if w.0 >= f.lightest && w.0 <= f.heaviest]
 }
 
-priv fn Native.type_controls(m: Native, mut v: ui.View<Msg>, key: str, t: qw.TextStyle) {
-    let f = qw.font_family(t.family)
-    v.row("$key.pair", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
-        m.select(mut v, "family", "style", "$key.family", "Font", t.family, fonts())
-        if f.lightest < f.heaviest { m.select(mut v, "weight", "style", "$key.weight", "Weight", "${std.num.clamp(t.weight, f.lightest, f.heaviest)}", weights(f)) }
-    }
-    m.set(mut v, "$key.size", "Size", t.size, 10, 200)
-    if f.italic { m.flag(mut v, "$key.italic", "Italic", t.italic) }
+priv fn Native.font_and_color(m: Native, mut v: ui.View<Msg>, key: str, t: qw.TextStyle) {
+    m.select(mut v, "$key.family", "style", "$key.family", "Font", t.family, fonts())
     m.color(mut v, "$key.color", "Color", t.color)
+}
+
+/// What the font holds besides its name and color.
+priv fn Native.letters(m: Native, mut v: ui.View<Msg>, key: str, t: qw.TextStyle) {
+    let f = qw.font_family(t.family)
+    if f.lightest < f.heaviest { m.select(mut v, "$key.weight", "style", "$key.weight", "Weight", "${std.num.clamp(t.weight, f.lightest, f.heaviest)}", weights(f)) }
+    if f.italic { m.flag(mut v, "$key.italic", "Italic", t.italic) }
     m.set(mut v, "$key.opacity", "Opacity", t.opacity * 100.0, 0, 100, "%")
     m.set(mut v, "$key.spacing", "Letter spacing", t.spacing, -50, 300)
 }
 
 priv fn Native.text_panel(m: Native, mut v: ui.View<Msg>, w: f32) {
     let s = m.app.editor.comp.style
-    if m.fold(mut v, "place", "Position") { m.place_part(mut v) }
-    m.type_controls(mut v, "text", s.text)
-    m.set(mut v, "line_height", "Line height", s.line_height * 100.0, 80, 250, "%")
+    // The message in full screen says the same, so this line goes once it was shown.
+    if !m.app.settings.gestures_seen { m.note(mut v, "tip", "Tap the preview to move and resize the text with your fingers.") }
+    m.font_and_color(mut v, "text", s.text)
     m.flag(mut v, "auto_contrast", "Adjust colors for readability", s.auto_contrast)
     if s.auto_contrast { m.note(mut v, "auto", "Text, shadow and box colors follow the background. Picking a color yourself turns this off.") }
+    if m.fold(mut v, "letters", "Weight and spacing") {
+        m.letters(mut v, "text", s.text)
+        m.set(mut v, "line_height", "Line height", s.line_height * 100.0, 80, 250, "%")
+    }
+    if m.fold(mut v, "place", "Position") { m.place_part(mut v) }
     if m.fold(mut v, "effects", "Shadow and outline") {
         m.set(mut v, "shadow", "Shadow", s.shadow * 100.0, 0, 100, "%")
         m.color(mut v, "shadow_color", "Shadow color", s.shadow_color)
@@ -362,7 +363,15 @@ priv fn Native.text_panel(m: Native, mut v: ui.View<Msg>, w: f32) {
     }
     if m.fold(mut v, "author", "Author line") {
         m.flag(mut v, "show_author", "Show the author", s.show_author)
-        m.type_controls(mut v, "author", s.author)
+        m.font_and_color(mut v, "author", s.author)
+        m.set(mut v, "author.size", "Size", s.author.size, 10, 200)
+        m.letters(mut v, "author", s.author)
+    }
+    if m.fold(mut v, "exact", "Exact values") {
+        m.set(mut v, "text.size", "Text size", s.text.size, 10, 200)
+        m.set(mut v, "max_width", "Text width", s.max_width * 100.0, 20, 100, "%")
+        m.set(mut v, "x", "Horizontal position", s.x * 100.0, 0, 100, "%")
+        m.set(mut v, "y", "Vertical position", s.y * 100.0, 0, 100, "%")
     }
     m.button(mut v, "reset", "Reset text and position", .Text, .Hug, act("reset", "text"))
 }
@@ -389,19 +398,13 @@ priv fn Native.place_part(m: Native, mut v: ui.View<Msg>) {
             }
         }
     }
-    m.note(mut v, "tip", "Tap the preview to drag, resize and widen the text with your fingers.")
     m.select(mut v, "align", "style", "align", "Alignment", s.align, [choice("left", "Left"), choice("center", "Center"), choice("right", "Right")])
-    m.set(mut v, "max_width", "Text width", s.max_width * 100.0, 20, 100, "%")
     m.flag(mut v, "safe_area", "Keep text in the safe area", s.safe_area)
     if s.safe_area {
         m.note(mut v, "safe", "Leaves room for the clock, notifications and buttons.")
         m.set(mut v, "safe_top", "Space at the top", s.safe_top * 100.0, 0, 40, "%")
         m.set(mut v, "safe_bottom", "Space at the bottom", s.safe_bottom * 100.0, 0, 40, "%")
         m.set(mut v, "safe_side", "Space at the sides", s.safe_side * 100.0, 0, 40, "%")
-    }
-    if m.fold(mut v, "fine", "Fine position") {
-        m.set(mut v, "x", "Horizontal", s.x * 100.0, 0, 100, "%")
-        m.set(mut v, "y", "Vertical", s.y * 100.0, 0, 100, "%")
     }
 }
 
@@ -447,21 +450,23 @@ priv fn Native.image_panel(m: Native, mut v: ui.View<Msg>, w: f32) {
     }
     if c.backdrop.kind == "image" {
         m.select(mut v, "fit", "style", "fit", "Framing", s.fit, [choice("fill", "Fill the screen"), choice("fit", "Show the whole image"), choice("crop", "Original pixel size")])
-        m.set(mut v, "zoom", "Zoom", s.zoom * 100.0, 100, 500, "%")
-        m.set(mut v, "pan_x", "Horizontal position", s.pan_x * 100.0, 0, 100, "%")
-        m.set(mut v, "pan_y", "Vertical position", s.pan_y * 100.0, 0, 100, "%")
     }
+    m.set(mut v, "veil", "Darken or lighten", (s.lighten - s.darken) * 100.0, -100, 100, "%")
     if m.fold(mut v, "adjust", "Adjust") {
         m.set(mut v, "brightness", "Brightness", s.brightness * 100.0, -100, 100)
         m.set(mut v, "contrast", "Contrast", s.contrast * 100.0, -100, 100)
         m.set(mut v, "saturation", "Saturation", s.saturation * 100.0, -100, 100)
         m.flag(mut v, "grayscale", "Black and white", s.grayscale)
         m.set(mut v, "blur", "Blur", s.blur, 0, 100)
-    }
-    if m.fold(mut v, "overlay", "Overlay") {
-        m.set(mut v, "veil", "Darken or lighten", (s.lighten - s.darken) * 100.0, -100, 100, "%")
         m.set(mut v, "shade", "Gradient from the bottom", s.shade * 100.0, 0, 100, "%")
         m.set(mut v, "vignette", "Vignette", s.vignette * 100.0, 0, 100, "%")
+    }
+    if c.backdrop.kind == "image" {
+        if m.fold(mut v, "exact", "Exact values") {
+            m.set(mut v, "zoom", "Zoom", s.zoom * 100.0, 100, 500, "%")
+            m.set(mut v, "pan_x", "Horizontal position", s.pan_x * 100.0, 0, 100, "%")
+            m.set(mut v, "pan_y", "Vertical position", s.pan_y * 100.0, 0, 100, "%")
+        }
     }
     m.button(mut v, "reset", "Reset image adjustments", .Text, .Hug, act("reset", "image"))
 }
@@ -510,17 +515,22 @@ priv fn Native.random_panel(m: Native, mut v: ui.View<Msg>, w: f32) {
 }
 
 /// The last step, in reach on every tab. A host that cannot set wallpapers saves the image here.
-priv fn Native.finish_bar(m: Native, mut v: ui.View<Msg>) {
+priv fn Native.finish_bar(m: Native, mut v: ui.View<Msg>, w: f32) {
     let a = m.app
     let sets = !a.host.targets.is_empty()
-    let label: str = if sets { "Set as wallpaper" } else { "Save to Pictures" }
+    let keep = std.num.min<f32>(m.sp(16.0) * 3.4 + 28.0, 110.0)
+    let room = w - keep - 44.0 - 16.0
+    let long: str = if sets { "Set as wallpaper" } else { "Save to Pictures" }
+    // A 320 dp phone has room for the short label only.
+    let fits = v.measure_text(long, ui.Font.sized(m.sp(16.0), ui.FACE_SEMIBOLD)) + 28.0 <= room
+    let label: str = if fits { long.clone() } else if sets { "Set wallpaper" } else { "Save image" }
     v.col("finish", ui.Box { h: .Hug, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 8.0 } }) { mut v =>
         if !a.editor.stage.is_empty() {
             m.idle_button(mut v, "busy", a.editor.stage)
             v.describe_live_polite()
         } else {
             v.row("pair", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-                v.col("keep", ui.Box { w: .Fixed { pt: std.num.min<f32>(m.sp(16.0) * 3.4 + 28.0, 110.0) }, h: .Hug }) { mut v =>
+                v.col("keep", ui.Box { w: .Fixed { pt: keep }, h: .Hug }) { mut v =>
                     if a.is_saved() {
                         m.button(mut v, "saved", "Saved", .Text, .Fill, act("saved"))
                         v.describe(0, "Shows the saved wallpapers")
@@ -531,32 +541,38 @@ priv fn Native.finish_bar(m: Native, mut v: ui.View<Msg>) {
                 } else {
                     m.button(mut v, "go", label, .Primary, .Fill, if sets { act("set_wallpaper") } else { act("export") })
                 }
+                v.col("more", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: m.touch() }, justify: .Center }) { mut v => m.icon_button(mut v, "export", "export", "Export", false, act("export_open")) }
             }
         }
     }
 }
 
-priv fn Native.export_panel(m: Native, mut v: ui.View<Msg>, w: f32) {
+/// Saving the image as a file, or sharing it.
+fn Native.export_sheet(m: Native, mut v: ui.View<Msg>, key: str, error: str) {
     let a = m.app
     let s = a.settings
     let c = a.editor.comp
-    let ready = a.editor.stage.is_empty() && a.export_block().is_empty()
-    let save = !a.host.targets.is_empty()
-    v.row("ways", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-        if save { if ready { m.button(mut v, "save", "Save to Pictures", .Plain, .Fill, act("export")) } else { m.idle_button(mut v, "save", "Save to Pictures") } }
-        if a.host.share { if ready { m.button(mut v, "share", "Share", .Plain, .Fill, act("export", "", "share")) } else { m.idle_button(mut v, "share", "Share") } }
-    }
-    m.field(mut v, "filename", "File name")
-    m.select(mut v, "format", "format", "", "Format", s.format, [choice("jpeg", "JPEG, small file"), choice("png", "PNG, exact pixels"), choice("webp", "WebP, exact pixels")])
-    if s.format == "jpeg" { m.slider(mut v, "quality", "Quality", s.quality.to_f64(), 40, 100, "", |n: i64| -> Msg { act("quality", "", "$n") }) }
-    m.note(mut v, "pixels", "${c.style.width} × ${c.style.height} pixels. ${qw.size_estimate(c.style, s)}")
-    if c.backdrop.kind == "image" { if c.wallpaper is .Some(p) {
-        let l = p.terms()
-        if l.needs_credit() {
-            let same: str = if l == .CcBySa { " If you publish the wallpaper, use the same license." } else { "" }
-            m.alert(mut v, "credit-note", "${p.credit()}\n${p.license} requires this credit wherever you share the wallpaper. A credit file is saved with the image.$same", false)
-            m.flag(mut v, "credit", "Also print the credit on the image", c.credit_on_image)
+    let why = a.export_block()
+    let ready = a.editor.stage.is_empty() && why.is_empty()
+    m.sheet(mut v, key, "Export", act("close")) { mut v =>
+        m.alert(mut v, "block", why)
+        m.field(mut v, "filename", "File name")
+        m.select(mut v, "format", "format", "", "Format", s.format, [choice("jpeg", "JPEG, small file"), choice("png", "PNG, exact pixels"), choice("webp", "WebP, exact pixels")])
+        if s.format == "jpeg" { m.slider(mut v, "quality", "Quality", s.quality.to_f64(), 40, 100, "", |n: i64| -> Msg { act("quality", "", "$n") }) }
+        m.note(mut v, "pixels", "${c.style.width} × ${c.style.height} pixels. ${qw.size_estimate(c.style, s)}")
+        m.alert(mut v, "error", error)
+        if m.fold(mut v, "size", "Size") { m.size_part(mut v, m.body_w()) }
+        if c.backdrop.kind == "image" { if c.wallpaper is .Some(p) {
+            let l = p.terms()
+            if l.needs_credit() {
+                let same: str = if l == .CcBySa { " If you publish the wallpaper, use the same license." } else { "" }
+                m.alert(mut v, "credit-note", "${p.credit()}\n${p.license} requires this credit wherever you share the wallpaper. A credit file is saved with the image.$same", false)
+                m.flag(mut v, "credit", "Also print the credit on the image", c.credit_on_image)
+            }
+        } }
+        v.row("ways", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            if a.host.share { if ready { m.button(mut v, "share", "Share", .Plain, .Fill, act("export", "", "share")) } else { m.idle_button(mut v, "share", "Share") } }
+            if ready { m.button(mut v, "save", "Save to Pictures", .Primary, .Fill, act("export")) } else { m.idle_button(mut v, "save", "Save to Pictures") }
         }
-    } }
-    if m.fold(mut v, "size", "Size") { m.size_part(mut v, w) }
+    }
 }
