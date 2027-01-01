@@ -7,6 +7,7 @@ Versions before 0.20.0 were private. Their code is not in this repository.
 - The source "Skeletor" with its 567 quotes is removed, because no permission for them is recorded. The account `@skeletor@mas.to` can still be added under Settings, Add a quote source.
 - Random quotes that came from it now come from "Classics". Favorites, own quotes and saved wallpapers stay.
 - The Release workflow signs the APK on GitHub after an approval and publishes an F-Droid repo on GitHub Pages.
+- The app has a new signing key. A version from before the F-Droid repo must be uninstalled first. Save a backup in Settings before that. It leaves out image files.
 
 ## 0.19.0, 2027-01-01
 

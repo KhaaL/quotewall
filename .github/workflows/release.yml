@@ -70,7 +70,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           APP_PACKAGE: app.quotewall
-          APP_CERT_SHA256: d60e12414db65d45c60a556ef1f255e13fd4edfd46d88f0c1c5c492457d38345
+          APP_CERT_SHA256: 8348e7179a520edc1827d82f454288e64c506ec5d466d7f97246e4ff6e20a81c
           APP_KEY: ${{ secrets.APP_KEY }}
           APP_KEY_PASSWORD: ${{ secrets.APP_KEY_PASSWORD }}
           SITE_URL: ${{ steps.pages.outputs.base_url }}

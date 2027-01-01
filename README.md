@@ -10,7 +10,7 @@ There is no account, no server of its own and no tracking. Pictures are opened, 
 The app needs Android 10, a 64-bit ARM processor and Vulkan 1.1. Add this address in F-Droid under Settings, Repositories:
 
 ```
-https://khaal.github.io/quotewall/repo?fingerprint=D60E12414DB65D45C60A556EF1F255E13FD4EDFD46D88F0C1C5C492457D38345
+https://khaal.github.io/quotewall/repo?fingerprint=8348E7179A520EDC1827D82F454288E64C506EC5D466D7F97246E4FF6E20A81C
 ```
 
 ## What comes with it
